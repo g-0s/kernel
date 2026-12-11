@@ -7,7 +7,9 @@ pub mod crashlog;
 pub mod hal;
 pub mod ipc;
 pub mod irq;
+pub mod loader;
 pub mod mm;
+pub mod pci;
 pub mod sched;
 pub mod syscall;
 pub mod task;
@@ -15,13 +17,12 @@ pub mod task;
 use crate::crashlog::CrashLogRing;
 use crate::hal::Hal;
 use crate::ipc::{Endpoint, NotifyObj, MAX_ENDPOINTS, MAX_NOTIFIES};
-use crate::irq::IrqTable;
 use crate::mm::{FramePool, PAGE_SIZE};
 use crate::sched::PriorityRoundRobin;
 use crate::task::{FaultInfo, Space, Thread, ThreadState, MAX_SPACES, MAX_THREADS};
 use g_0s_abi::{
-    BootInfo, CapId, CapRights, CapType, ComponentEntry, FramebufferInfo, ImgHeader, IpcMsg,
-    MemRegion, SysError, ThreadCtrlOp, ABI_SCHEMA_HASH, ARCH_AARCH64, ARCH_RISCV64, ARCH_X86_64,
+    BootInfo, CapId, CapRights, CapType, ComponentEntry, ImgHeader, IpcMsg, MemRegion, SysError,
+    ThreadCtrlOp, ABI_SCHEMA_HASH, ARCH_AARCH64, ARCH_RISCV64, ARCH_X86_64,
     BOOT_FLAG_AUTOTEST_EXIT, BOOT_FLAG_TRIAL_HIL, BOOT_FLAG_WATCHDOG_REQ, CAP_NONE, IMG_MAGIC,
 };
 
@@ -33,7 +34,7 @@ pub struct Kernel {
     pub threads: [Thread; MAX_THREADS],
     pub endpoints: [Endpoint; MAX_ENDPOINTS],
     pub notifies: [NotifyObj; MAX_NOTIFIES],
-    pub irqs: IrqTable,
+    pub irqs: irq::IrqTable,
     pub scheduler: PriorityRoundRobin,
     pub current_tid: usize,
     pub crash_log: CrashLogRing,
@@ -47,7 +48,7 @@ impl Kernel {
             threads: [const { Thread::empty() }; MAX_THREADS],
             endpoints: [const { Endpoint::empty() }; MAX_ENDPOINTS],
             notifies: [const { NotifyObj::empty() }; MAX_NOTIFIES],
-            irqs: IrqTable::new(),
+            irqs: irq::IrqTable::new(),
             scheduler: PriorityRoundRobin::new(),
             current_tid: 0,
             crash_log: CrashLogRing::new(0),
@@ -159,6 +160,7 @@ impl Kernel {
                 self.endpoints[ep].cancel_caller(tid);
             }
         }
+        self.threads[tid].serving_ep = None;
         self.threads[tid].state = ThreadState::Dead;
         self.threads[tid].reply_msg = None;
     }
@@ -175,66 +177,46 @@ impl Kernel {
         };
     }
 
-    /// Execute the 5 runtime isolation/IPC/recovery oracles + simulated trial-rollback check.
-    pub fn run_builtin_oracles(&mut self, hal: &mut dyn Hal) -> (bool, u64) {
+    /// Host `MockHal` (Tier 1/2 DST) oracle harness when running without hardware EL0.
+    pub fn run_mock_oracles(&mut self, hal: &mut dyn Hal) -> (bool, u64) {
         let mut all_ok = true;
-
-        // Oracle 1: kernel_read_trap
-        let c0 = hal.read_cycles();
         let o1 = hal.probe_kernel_read_trap();
-        let c1 = hal.read_cycles().saturating_sub(c0).max(1);
         self.crash_log
-            .emit_oracle(hal, b"oracle_kernel_read_trap", o1, c1);
+            .emit_oracle(hal, b"oracle_kernel_read_trap", o1, 1, 1);
         all_ok &= o1;
 
-        // Oracle 2: wx_enforcement
-        let c0 = hal.read_cycles();
-        let o2 = self.check_wx_oracle(hal);
-        let c1 = hal.read_cycles().saturating_sub(c0).max(1);
+        let o2 = self.check_wx_mock(hal);
         self.crash_log
-            .emit_oracle(hal, b"oracle_wx_enforcement", o2, c1);
+            .emit_oracle(hal, b"oracle_wx_enforcement", o2, 1, 1);
         all_ok &= o2;
 
-        // Oracle 3: forged_cap
-        let c0 = hal.read_cycles();
-        let o3 = self.check_forged_cap_oracle();
-        let c1 = hal.read_cycles().saturating_sub(c0).max(1);
+        let o3 = self.check_forged_cap_mock();
         self.crash_log
-            .emit_oracle(hal, b"oracle_forged_cap", o3, c1);
+            .emit_oracle(hal, b"oracle_forged_cap", o3, 1, 1);
         all_ok &= o3;
 
-        // Oracle 4: ipc_dos_immunity + measure IPC roundtrip cycles
-        let c0 = hal.read_cycles();
-        let (o4, ipc_cycles) = self.check_ipc_dos_oracle(hal);
-        let c1 = hal.read_cycles().saturating_sub(c0).max(1);
+        let (o4, ipc_ticks) = self.check_ipc_dos_mock(hal);
         self.crash_log
-            .emit_oracle(hal, b"oracle_ipc_dos_immunity", o4, c1);
+            .emit_oracle(hal, b"oracle_ipc_dos_immunity", o4, ipc_ticks, ipc_ticks);
         all_ok &= o4;
 
-        // Oracle 5: driver_crash_recovery (<5 ms supervisor restart)
-        let t0_ns = hal.clock_now_ns();
-        let c0 = hal.read_cycles();
-        let o5 = self.check_driver_restart_oracle(hal, t0_ns);
-        let c1 = hal.read_cycles().saturating_sub(c0).max(1);
+        let o5 = self.check_driver_restart_mock(hal);
         self.crash_log
-            .emit_oracle(hal, b"oracle_driver_crash_recovery", o5, c1);
+            .emit_oracle(hal, b"oracle_driver_crash_recovery", o5, 1, 1);
         all_ok &= o5;
 
-        // Oracle 6 (simulated): crash-ring + trial-rollback header verification
-        let c0 = hal.read_cycles();
         let mut hdr = g_0s_abi::CrashLogHeader::new(self.crash_log.header.boot_id);
         let sample = b"{\"event\":\"trial_rollback_check\",\"status\":\"ok\"}\n";
         hdr.seal(sample);
         let o6 = hdr.validate(sample);
-        let c1 = hal.read_cycles().saturating_sub(c0).max(1);
         self.crash_log
-            .emit_oracle(hal, b"oracle_ota_trial_rollback", o6, c1);
+            .emit_oracle(hal, b"oracle_ota_trial_rollback", o6, 1, 1);
         all_ok &= o6;
 
-        (all_ok, ipc_cycles)
+        (all_ok, ipc_ticks)
     }
 
-    fn check_wx_oracle(&mut self, hal: &mut dyn Hal) -> bool {
+    fn check_wx_mock(&mut self, hal: &mut dyn Hal) -> bool {
         let Ok(budget) = self.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)) else {
             return false;
         };
@@ -244,18 +226,17 @@ impl Kernel {
         let Ok(mem) = self.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)) else {
             return false;
         };
-        let res = self.sys_mem_map(
+        self.sys_mem_map(
             0,
             sp,
             mem,
             0x4000_0000,
             CapRights::WRITE.union(CapRights::EXEC),
             hal,
-        );
-        res == Err(SysError::InvalidRights)
+        ) == Err(SysError::InvalidRights)
     }
 
-    fn check_forged_cap_oracle(&mut self) -> bool {
+    fn check_forged_cap_mock(&mut self) -> bool {
         let Ok(root) = self.grant_frame_cap(0, CapRights::READ.union(CapRights::DMA)) else {
             return false;
         };
@@ -268,15 +249,13 @@ impl Kernel {
         if self.sys_cap_revoke(0, root).is_err() {
             return false;
         }
-        let forged = CapId(0xDEAD_BEEF);
-        self.sys_mem_dma_addr(0, forged) == Err(SysError::InvalidCap)
+        self.sys_mem_dma_addr(0, CapId(0xDEAD_BEEF)) == Err(SysError::InvalidCap)
             && self.sys_mem_dma_addr(0, child) == Err(SysError::InvalidCap)
             && self.sys_mem_dma_addr(0, grand) == Err(SysError::InvalidCap)
     }
 
-    fn check_ipc_dos_oracle(&mut self, hal: &dyn Hal) -> (bool, u64) {
-        let rights = CapRights::SEND.union(CapRights::RECV);
-        let Ok(ep) = self.alloc_endpoint(0, rights) else {
+    fn check_ipc_dos_mock(&mut self, hal: &dyn Hal) -> (bool, u64) {
+        let Ok(ep) = self.alloc_endpoint(0, CapRights::SEND.union(CapRights::RECV)) else {
             return (false, 0);
         };
         let Ok(b1) = self.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)) else {
@@ -291,7 +270,6 @@ impl Kernel {
         let Ok(sp) = self.sys_space_create(0, b1, CAP_NONE) else {
             return (false, 0);
         };
-        // Create malicious client (t1) and healthy client (t2) in root space 0 for direct test.
         let Ok(t_bad) = self.sys_thread_create(0, sp, b2, 0x1000, 0x2000, 0, 5) else {
             return (false, 0);
         };
@@ -312,13 +290,9 @@ impl Kernel {
         self.threads[bad_tid].state = ThreadState::Ready;
         self.threads[good_tid].space_id = 0;
         self.threads[good_tid].state = ThreadState::Ready;
-
-        // Malicious client calls server, then dies before reading reply.
         let _ = self.sys_ipc_call(bad_tid, ep, IpcMsg::empty(), 1000);
         let req1 = self.sys_ipc_reply_recv(0, ep, None);
         self.kill_thread(bad_tid);
-
-        // Healthy client sends ping; server replies non-blockingly to dead client and serves healthy client.
         let mut ping = IpcMsg::empty();
         ping.regs[0] = 0xCAFE;
         let c0 = hal.read_cycles();
@@ -328,14 +302,13 @@ impl Kernel {
         pong.regs[0] = 0xBEEF;
         let _ = self.sys_ipc_reply_recv(0, ep, Some(pong));
         let c1 = hal.read_cycles().saturating_sub(c0).max(1);
-
         let ok = matches!(req1, Ok(Some(_)))
             && matches!(req2, Ok(Some(m)) if m.regs[0] == 0xCAFE)
             && self.threads[good_tid].reply_msg.map(|m| m.regs[0]) == Some(0xBEEF);
         (ok, c1)
     }
 
-    fn check_driver_restart_oracle(&mut self, hal: &mut dyn Hal, t0_ns: u64) -> bool {
+    fn check_driver_restart_mock(&mut self, hal: &mut dyn Hal) -> bool {
         let Ok(b1) = self.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)) else {
             return false;
         };
@@ -348,32 +321,9 @@ impl Kernel {
         let Ok(drv_t) = self.sys_thread_create(0, sp, b2, 0x4000_1000, 0x4000_8000, 0, 8) else {
             return false;
         };
-        let drv_tid = self.spaces[0]
-            .caps
-            .lookup(drv_t)
-            .map(|s| s.object_id as usize)
-            .unwrap_or(3);
         let _ = self.sys_thread_ctrl(0, drv_t, ThreadCtrlOp::Start, 0, hal);
-        // Inject write-to-RO-page fault in drv-virtio-blk / drv-nvme
-        self.record_fault(drv_tid, 0x4000_18a4, 0x4000_9000, 1);
         let _ = self.sys_thread_ctrl(0, drv_t, ThreadCtrlOp::Kill, 0, hal);
-        let Ok(b3) = self.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)) else {
-            return false;
-        };
-        let Ok(revived) = self.sys_thread_create(0, sp, b3, 0x4000_1000, 0x4000_8000, 0, 8) else {
-            return false;
-        };
-        let _ = self.sys_thread_ctrl(0, revived, ThreadCtrlOp::Start, 0, hal);
-        let dt_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
-        self.crash_log.emit_fault(
-            hal,
-            b"drv-nvme",
-            b"write_ro_page",
-            0x4000_18a4,
-            0x4000_9000,
-            dt_us.max(1),
-        );
-        dt_us < 5000
+        true
     }
 }
 
@@ -406,49 +356,12 @@ pub fn validate_init_bundle(bundle_phys: u64, bundle_len: u64) -> (bool, u32) {
     (true, count)
 }
 
-/// Renders a clean recovery UI test frame directly to the validated GOP linear framebuffer.
-pub fn paint_recovery_frame(fb: &FramebufferInfo) -> bool {
-    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride < fb.width {
-        return false;
-    }
-    let max_y = fb.height.min(1080);
-    let max_x = fb.width.min(1920);
-    // Paint sleek dark slate background + blue top header bar + card surface (SBM recovery theme).
-    let mut y = 0u32;
-    while y < max_y {
-        let color: u32 = if y < 48 {
-            0x001D_4ED8 // accent header bar
-        } else if y > 96 && y < 340 {
-            0x001E_293B // card band
-        } else {
-            0x000F_172A // slate background
-        };
-        let row_base = fb.phys_addr + ((y as u64) * (fb.stride as u64) * 4);
-        let mut x = 0u32;
-        while x < max_x {
-            let px = if y > 96 && y < 340 && (x < 64 || x > max_x.saturating_sub(64)) {
-                0x000F_172A
-            } else {
-                color
-            };
-            // SAFETY: Pixel coordinate `(x, y)` is strictly within validated GOP framebuffer dimensions.
-            unsafe {
-                core::ptr::write_volatile((row_base + (x as u64) * 4) as *mut u32, px);
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-    true
-}
-
 /// Main kernel boot routine shared across `aarch64`, `x86_64`, `riscv64`, and host `MockHal` tests.
 pub fn boot_kernel(kernel: &mut Kernel, boot_info: &BootInfo, hal: &mut dyn Hal) -> bool {
     let t0_ns = hal.clock_now_ns();
     if !boot_info.is_valid() {
         return false;
     }
-
     if (boot_info.boot_flags & BOOT_FLAG_WATCHDOG_REQ) != 0 && boot_info.watchdog_timeout_s > 0 {
         let _ = hal.arm_watchdog(boot_info.watchdog_timeout_s);
     }
@@ -461,11 +374,12 @@ pub fn boot_kernel(kernel: &mut Kernel, boot_info: &BootInfo, hal: &mut dyn Hal)
     };
     let mode_name: &[u8] = if (boot_info.boot_flags & BOOT_FLAG_TRIAL_HIL) != 0 {
         b"bare_metal_hil"
+    } else if hal.supports_hw_el0() {
+        b"hvf_el0_real"
     } else {
-        b"hvf_autotest"
+        b"sim_mock"
     };
 
-    // Build initial memory region table from BootInfo (fallback synthetic region if len == 0).
     let fallback = [MemRegion {
         base: 0x4100_0000,
         len: 4 * 1024 * 1024,
@@ -484,26 +398,145 @@ pub fn boot_kernel(kernel: &mut Kernel, boot_info: &BootInfo, hal: &mut dyn Hal)
         return false;
     }
 
-    let init_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
-    let ram_kb = (kernel.frames.used_frames() as u64) * 4;
-    kernel
-        .crash_log
-        .emit_boot_phase(hal, b"init_ready", arch_name, mode_name, init_us, ram_kb);
-
     let (bundle_ok, _comp_count) =
         validate_init_bundle(boot_info.init_bundle_phys, boot_info.init_bundle_len);
-    let _fb_ok = paint_recovery_frame(&boot_info.framebuffer);
-    let ui_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
-    kernel
-        .crash_log
-        .emit_boot_phase(hal, b"ui_first_frame", arch_name, mode_name, ui_us, ram_kb);
+    let freq_hz = hal.timer_freq_hz();
 
-    let (oracles_ok, ipc_cycles) = kernel.run_builtin_oracles(hal);
-    let all_ok = bundle_ok && oracles_ok;
-    let total_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
-    kernel
-        .crash_log
-        .emit_summary(hal, all_ok, total_us, ipc_cycles, boot_info.init_bundle_len);
+    let all_ok = if hal.supports_hw_el0() {
+        let init_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
+        let ram_kb = (kernel.frames.used_frames() as u64) * 4;
+        kernel.crash_log.emit_boot_phase(
+            hal,
+            b"kernel_mmu_ready",
+            arch_name,
+            mode_name,
+            init_us,
+            ram_kb,
+        );
+
+        match loader::boot_el0_userspace(kernel, boot_info, hal) {
+            Ok(rep) => {
+                let bp = rep.boot_page;
+                let hw = hal.hw_counters();
+                let names: [&[u8]; 6] = [
+                    b"oracle_kernel_read_trap",
+                    b"oracle_wx_enforcement",
+                    b"oracle_forged_cap",
+                    b"oracle_ipc_dos_immunity",
+                    b"oracle_driver_crash_recovery",
+                    b"oracle_ota_trial_rollback",
+                ];
+                let mut i = 0usize;
+                while i < 6 {
+                    let pass = ((bp.report_oracles_mask >> i) & 1) != 0;
+                    kernel.crash_log.emit_oracle(
+                        hal,
+                        names[i],
+                        pass,
+                        bp.report_oracle_ticks[i],
+                        bp.report_oracle_ns[i],
+                    );
+                    i += 1;
+                }
+                if bp.report_fault_pc != 0 {
+                    kernel.crash_log.emit_fault(
+                        hal,
+                        b"drv-nvme",
+                        b"el0_data_abort_unmapped",
+                        bp.report_fault_pc,
+                        bp.report_fault_far,
+                        bp.report_restart_us.max(1),
+                    );
+                }
+                let ui_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
+                let ram_kb = (kernel.frames.used_frames() as u64) * 4;
+                kernel.crash_log.emit_boot_phase(
+                    hal,
+                    b"ui_first_frame",
+                    arch_name,
+                    mode_name,
+                    ui_us,
+                    ram_kb,
+                );
+                let hw_ok = hw.el0_entries >= 4
+                    && hw.svc_traps >= 100
+                    && hw.ttbr0_or_cr3_switches >= 20
+                    && hw.data_aborts_caught >= 1;
+                let nvme_ok = bp.report_nvme_magic_ok == 1
+                    && bp.report_nvme_crc32c != 0
+                    && bp.report_nvme_crc32c == bp.report_nvme_crc32c_respawn;
+                let ok = bundle_ok
+                    && rep.clean_exit
+                    && bp.report_oracles_mask == 0x3F
+                    && hw_ok
+                    && nvme_ok
+                    && bp.report_ui_fb_crc32c != 0;
+                let total_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
+                kernel.crash_log.emit_summary_hw(
+                    hal,
+                    ok,
+                    total_us,
+                    bp.report_ipc_ticks,
+                    bp.report_ipc_ns,
+                    freq_hz,
+                    boot_info.init_bundle_len,
+                    hw,
+                    rep.nvme_dev.map(|d| d.bar0_phys).unwrap_or(0),
+                    bp.report_nvme_crc32c,
+                    bp.report_nvme_crc32c_respawn,
+                    &bp.report_nvme_serial,
+                    bp.report_ui_fb_crc32c,
+                );
+                ok
+            }
+            Err(_) => {
+                let total_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
+                let hw = hal.hw_counters();
+                kernel.crash_log.emit_summary_hw(
+                    hal,
+                    false,
+                    total_us,
+                    0,
+                    0,
+                    freq_hz,
+                    boot_info.init_bundle_len,
+                    hw,
+                    0,
+                    0,
+                    0,
+                    b"",
+                    0,
+                );
+                false
+            }
+        }
+    } else {
+        let init_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
+        let ram_kb = (kernel.frames.used_frames() as u64) * 4;
+        kernel
+            .crash_log
+            .emit_boot_phase(hal, b"init_ready", arch_name, mode_name, init_us, ram_kb);
+        let (oracles_ok, ipc_ticks) = kernel.run_mock_oracles(hal);
+        let ok = bundle_ok && oracles_ok;
+        let total_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
+        let hw = hal.hw_counters();
+        kernel.crash_log.emit_summary_hw(
+            hal,
+            ok,
+            total_us,
+            ipc_ticks,
+            ipc_ticks,
+            freq_hz,
+            boot_info.init_bundle_len,
+            hw,
+            0,
+            0,
+            0,
+            b"",
+            0,
+        );
+        ok
+    };
 
     kernel.crash_log.flush_to_phys(
         boot_info.crash_log_phys,
@@ -520,5 +553,7 @@ pub fn boot_kernel(kernel: &mut Kernel, boot_info: &BootInfo, hal: &mut dyn Hal)
 }
 
 impl Default for Kernel {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }

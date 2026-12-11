@@ -1,4 +1,5 @@
 use crate::cap::CapTable;
+use crate::hal::TrapFrame;
 use g_0s_abi::{CapId, IpcMsg};
 
 pub const MAX_SPACES: usize = 32;
@@ -63,7 +64,9 @@ pub struct Thread {
     pub arg: u64,
     pub reply_msg: Option<IpcMsg>,
     pub reply_ep: Option<usize>,
+    pub serving_ep: Option<usize>,
     pub fault: FaultInfo,
+    pub tf: TrapFrame,
 }
 
 impl Thread {
@@ -77,7 +80,9 @@ impl Thread {
             arg: 0,
             reply_msg: None,
             reply_ep: None,
+            serving_ep: None,
             fault: FaultInfo::zero(),
+            tf: TrapFrame::zero(),
         }
     }
 }

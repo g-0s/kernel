@@ -2,7 +2,10 @@ use g_0s_abi::{CapRights, MemKind, MemRegion, SysError};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const USER_VA_LIMIT: u64 = 0x0000_8000_0000_0000;
-pub const MAX_MANAGED_FRAMES: usize = 4096;
+/// Kernel higher-half direct map (HHDM) base in TTBR1_EL1 (AArch64) / upper canonical half (x86_64).
+pub const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
+/// 16,384 x 4 KiB = 64 MiB of managed physical frames (2 KiB bitmap in .bss).
+pub const MAX_MANAGED_FRAMES: usize = 16384;
 const BITMAP_WORDS: usize = MAX_MANAGED_FRAMES / 64;
 
 /// Fixed-pool physical frame allocator carved at boot init; zero runtime heap.
@@ -67,6 +70,39 @@ impl FramePool {
                 }
             }
             w += 1;
+        }
+        Err(SysError::OutOfMemory)
+    }
+
+    /// Allocates `count` physically contiguous 4 KiB frames (for DMA pools / shared framebuffers).
+    pub fn alloc_contiguous(&mut self, count: usize) -> Result<u64, SysError> {
+        if count == 0 || count > self.total_frames {
+            return Err(SysError::OutOfMemory);
+        }
+        let mut run = 0usize;
+        let mut start = 0usize;
+        let mut idx = 0usize;
+        while idx < self.total_frames {
+            let used = (self.bitmap[idx / 64] & (1u64 << (idx % 64))) != 0;
+            if !used {
+                if run == 0 {
+                    start = idx;
+                }
+                run += 1;
+                if run == count {
+                    let mut k = 0;
+                    while k < count {
+                        let f = start + k;
+                        self.bitmap[f / 64] |= 1u64 << (f % 64);
+                        k += 1;
+                    }
+                    self.used_frames += count;
+                    return Ok(self.base_pa + (start as u64) * PAGE_SIZE);
+                }
+            } else {
+                run = 0;
+            }
+            idx += 1;
         }
         Err(SysError::OutOfMemory)
     }

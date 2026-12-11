@@ -1,4 +1,4 @@
-use crate::hal::Hal;
+use crate::hal::{Hal, HwCounters};
 use g_0s_abi::{
     CrashLogHeader, CRASH_FLAG_CLEAN_EXIT, CRASH_FLAG_FAULT_CAPTURED, CRASH_FLAG_TRUNCATED,
 };
@@ -16,7 +16,14 @@ pub struct CrashLogRing {
 impl CrashLogRing {
     pub const fn new(boot_id: u64) -> Self {
         Self {
-            header: CrashLogHeader { magic: [0u8; 8], boot_id, write_offset: 0, flags: 0, payload_crc32: 0, header_crc32: 0 },
+            header: CrashLogHeader {
+                magic: [0u8; 8],
+                boot_id,
+                write_offset: 0,
+                flags: 0,
+                payload_crc32: 0,
+                header_crc32: 0,
+            },
             payload: [0u8; CRASH_PAYLOAD_CAP],
             len: 0,
         }
@@ -118,16 +125,25 @@ impl CrashLogRing {
         }
     }
 
-    pub fn emit_oracle(&mut self, hal: &mut dyn Hal, name: &[u8], pass: bool, cycles: u64) {
+    pub fn emit_oracle(
+        &mut self,
+        hal: &mut dyn Hal,
+        name: &[u8],
+        pass: bool,
+        timer_ticks: u64,
+        ns: u64,
+    ) {
         let start = self.len;
         self.push_bytes(b"{\"event\":\"oracle\",\"name\":\"");
         self.push_bytes(name);
         self.push_bytes(if pass {
-            b"\",\"status\":\"pass\",\"cycles\":"
+            b"\",\"status\":\"pass\",\"timer_ticks\":"
         } else {
-            b"\",\"status\":\"fail\",\"cycles\":"
+            b"\",\"status\":\"fail\",\"timer_ticks\":"
         });
-        self.push_u64_dec(cycles);
+        self.push_u64_dec(timer_ticks);
+        self.push_bytes(b",\"ns\":");
+        self.push_u64_dec(ns);
         self.push_bytes(b"}\n");
         if self.len > start {
             hal.put_bytes(&self.payload[start..self.len]);
@@ -160,13 +176,22 @@ impl CrashLogRing {
         }
     }
 
-    pub fn emit_summary(
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_summary_hw(
         &mut self,
         hal: &mut dyn Hal,
         pass: bool,
         boot_to_ui_us: u64,
-        ipc_rt_cycles: u64,
+        ipc_rt_ticks: u64,
+        ipc_rt_ns: u64,
+        timer_freq_hz: u64,
         img_bytes: u64,
+        hw: HwCounters,
+        nvme_bar_phys: u64,
+        nvme_crc32c: u64,
+        nvme_crc32c_respawn: u64,
+        nvme_serial: &[u8],
+        ui_fb_crc32c: u64,
     ) {
         let start = self.len;
         self.push_bytes(if pass {
@@ -175,11 +200,41 @@ impl CrashLogRing {
             b"{\"event\":\"summary\",\"status\":\"fail\",\"boot_to_ui_us\":"
         });
         self.push_u64_dec(boot_to_ui_us);
-        self.push_bytes(b",\"ipc_rt_cycles\":");
-        self.push_u64_dec(ipc_rt_cycles);
+        self.push_bytes(b",\"ipc_rt_timer_ticks\":");
+        self.push_u64_dec(ipc_rt_ticks);
+        self.push_bytes(b",\"ipc_rt_ns\":");
+        self.push_u64_dec(ipc_rt_ns);
+        self.push_bytes(b",\"timer_freq_hz\":");
+        self.push_u64_dec(timer_freq_hz);
         self.push_bytes(b",\"img_bytes\":");
         self.push_u64_dec(img_bytes);
-        self.push_bytes(b"}\n");
+        self.push_bytes(b",\"hw_el0_entries\":");
+        self.push_u64_dec(hw.el0_entries);
+        self.push_bytes(b",\"hw_svc_traps\":");
+        self.push_u64_dec(hw.svc_traps);
+        self.push_bytes(b",\"hw_ttbr0_or_cr3_switches\":");
+        self.push_u64_dec(hw.ttbr0_or_cr3_switches);
+        self.push_bytes(b",\"hw_data_aborts_caught\":");
+        self.push_u64_dec(hw.data_aborts_caught);
+        self.push_bytes(b",\"nvme_bar0_phys\":\"");
+        self.push_u64_hex(nvme_bar_phys);
+        self.push_bytes(b"\",\"nvme_serial\":\"");
+        let mut s_len = 0;
+        while s_len < nvme_serial.len() && nvme_serial[s_len] >= 0x20 && nvme_serial[s_len] <= 0x7E
+        {
+            s_len += 1;
+        }
+        while s_len > 0 && nvme_serial[s_len - 1] == b' ' {
+            s_len -= 1;
+        }
+        self.push_bytes(&nvme_serial[..s_len]);
+        self.push_bytes(b"\",\"nvme_sector0_crc32c\":\"");
+        self.push_u64_hex(nvme_crc32c);
+        self.push_bytes(b"\",\"nvme_respawn_crc32c\":\"");
+        self.push_u64_hex(nvme_crc32c_respawn);
+        self.push_bytes(b"\",\"ui_fb_crc32c\":\"");
+        self.push_u64_hex(ui_fb_crc32c);
+        self.push_bytes(b"\"}\n");
         if self.len > start {
             hal.put_bytes(&self.payload[start..self.len]);
         }
