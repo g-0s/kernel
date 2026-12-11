@@ -1,0 +1,30 @@
+[package]
+name = "g-0s-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-heap capability microkernel for g-0s (Good-OS)"
+
+[lib]
+name = "g_0s_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "g-0s-kernel"
+path = "src/main.rs"
+required-features = ["bare-metal"]
+
+[features]
+default = []
+bare-metal = []
+early-serial = []
+
+[dependencies]
+g-0s-abi = { path = "../abi" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
