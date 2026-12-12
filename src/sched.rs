@@ -18,32 +18,22 @@ impl PriorityRoundRobin {
 
 impl SchedPolicy for PriorityRoundRobin {
     fn pick_next(&mut self, threads: &[Thread; MAX_THREADS], current: usize) -> Option<usize> {
-        let mut best_idx: Option<usize> = None;
-        let mut best_prio: u8 = 0;
-        let mut offset = 1;
-        while offset <= MAX_THREADS {
+        let (mut best_idx, mut best_prio) = (None, 0u8);
+        for offset in 1..=MAX_THREADS {
             let idx = (self.cursor + offset) % MAX_THREADS;
             let t = &threads[idx];
-            if matches!(t.state, ThreadState::Ready | ThreadState::Running) {
-                let dominates = match best_idx {
-                    None => true,
-                    Some(_) => t.prio > best_prio,
-                };
-                if dominates {
-                    best_idx = Some(idx);
-                    best_prio = t.prio;
-                }
+            if matches!(t.state, ThreadState::Ready | ThreadState::Running)
+                && (best_idx.is_none() || t.prio > best_prio)
+            {
+                best_idx = Some(idx);
+                best_prio = t.prio;
             }
-            offset += 1;
         }
         if let Some(chosen) = best_idx {
             self.cursor = chosen;
             return Some(chosen);
         }
-        if current < MAX_THREADS && matches!(threads[current].state, ThreadState::Running) {
-            return Some(current);
-        }
-        None
+        (current < MAX_THREADS && threads[current].state == ThreadState::Running).then_some(current)
     }
 }
 

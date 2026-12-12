@@ -43,20 +43,18 @@ impl IrqTable {
         if notify_idx >= MAX_NOTIFIES || bit_mask == 0 {
             return Err(SysError::InvalidArg);
         }
-        let mut i = 0;
-        while i < MAX_IRQS {
-            if !self.entries[i].active {
-                self.entries[i] = IrqBinding {
-                    active: true,
-                    irq_line,
-                    notify_idx,
-                    bit_mask,
-                };
-                return Ok(i);
-            }
-            i += 1;
-        }
-        Err(SysError::TableFull)
+        let i = self
+            .entries
+            .iter()
+            .position(|e| !e.active)
+            .ok_or(SysError::TableFull)?;
+        self.entries[i] = IrqBinding {
+            active: true,
+            irq_line,
+            notify_idx,
+            bit_mask,
+        };
+        Ok(i)
     }
 
     /// Route a hardware IRQ into its bound `NotifyObj` and return any woken waiter thread ID.
@@ -66,16 +64,11 @@ impl IrqTable {
         notifies: &mut [NotifyObj; MAX_NOTIFIES],
         hal: &mut dyn Hal,
     ) -> Option<usize> {
-        let mut woken = None;
-        let mut i = 0;
-        while i < MAX_IRQS {
-            let b = self.entries[i];
-            if b.active && b.irq_line == irq_line && b.notify_idx < MAX_NOTIFIES {
-                woken = notifies[b.notify_idx].signal(b.bit_mask);
-                break;
-            }
-            i += 1;
-        }
+        let woken = self
+            .entries
+            .iter()
+            .find(|b| b.active && b.irq_line == irq_line && b.notify_idx < MAX_NOTIFIES)
+            .and_then(|b| notifies[b.notify_idx].signal(b.bit_mask));
         hal.ack_irq(irq_line);
         woken
     }

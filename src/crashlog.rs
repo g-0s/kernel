@@ -39,17 +39,12 @@ impl CrashLogRing {
             self.header.flags |= CRASH_FLAG_TRUNCATED;
             return;
         }
-        let mut i = 0;
-        while i < bytes.len() {
-            self.payload[self.len + i] = bytes[i];
-            i += 1;
-        }
+        self.payload[self.len..self.len + bytes.len()].copy_from_slice(bytes);
         self.len += bytes.len();
     }
 
     pub fn push_u64_dec(&mut self, mut val: u64) {
-        let mut tmp = [0u8; 20];
-        let mut n = 0usize;
+        let (mut tmp, mut n) = ([0u8; 20], 0usize);
         if val == 0 {
             self.push_bytes(b"0");
             return;
@@ -61,24 +56,42 @@ impl CrashLogRing {
         }
         while n > 0 {
             n -= 1;
-            let b = [tmp[n]];
-            self.push_bytes(&b);
+            self.push_bytes(&[tmp[n]]);
         }
     }
 
     pub fn push_u64_hex(&mut self, val: u64) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         self.push_bytes(b"0x");
-        let mut started = false;
-        let mut shift = 60i32;
+        let (mut started, mut shift) = (false, 60i32);
         while shift >= 0 {
             let nib = ((val >> (shift as u32)) & 0xF) as usize;
             if nib != 0 || started || shift == 0 {
                 started = true;
-                let b = [HEX[nib]];
-                self.push_bytes(&b);
+                self.push_bytes(&[HEX[nib]]);
             }
             shift -= 4;
+        }
+    }
+
+    fn kv_dec(&mut self, k: &[u8], v: u64) {
+        self.push_bytes(k);
+        self.push_u64_dec(v);
+    }
+
+    fn kv_hex(&mut self, k: &[u8], v: u64) {
+        self.push_bytes(k);
+        self.push_u64_hex(v);
+    }
+
+    fn kv_str(&mut self, k: &[u8], v: &[u8]) {
+        self.push_bytes(k);
+        self.push_bytes(v);
+    }
+
+    fn flush_line(&mut self, hal: &mut dyn Hal, start: usize) {
+        if self.len > start {
+            hal.put_bytes(&self.payload[start..self.len]);
         }
     }
 
@@ -109,20 +122,13 @@ impl CrashLogRing {
         ram_kb: u64,
     ) {
         let start = self.len;
-        self.push_bytes(b"{\"event\":\"boot_phase\",\"phase\":\"");
-        self.push_bytes(phase);
-        self.push_bytes(b"\",\"arch\":\"");
-        self.push_bytes(arch);
-        self.push_bytes(b"\",\"mode\":\"");
-        self.push_bytes(mode);
-        self.push_bytes(b"\",\"us\":");
-        self.push_u64_dec(us);
-        self.push_bytes(b",\"ram_used_kb\":");
-        self.push_u64_dec(ram_kb);
+        self.kv_str(b"{\"event\":\"boot_phase\",\"phase\":\"", phase);
+        self.kv_str(b"\",\"arch\":\"", arch);
+        self.kv_str(b"\",\"mode\":\"", mode);
+        self.kv_dec(b"\",\"us\":", us);
+        self.kv_dec(b",\"ram_used_kb\":", ram_kb);
         self.push_bytes(b"}\n");
-        if self.len > start {
-            hal.put_bytes(&self.payload[start..self.len]);
-        }
+        self.flush_line(hal, start);
     }
 
     pub fn emit_oracle(
@@ -134,20 +140,16 @@ impl CrashLogRing {
         ns: u64,
     ) {
         let start = self.len;
-        self.push_bytes(b"{\"event\":\"oracle\",\"name\":\"");
-        self.push_bytes(name);
-        self.push_bytes(if pass {
+        self.kv_str(b"{\"event\":\"oracle\",\"name\":\"", name);
+        let st = if pass {
             b"\",\"status\":\"pass\",\"timer_ticks\":"
         } else {
             b"\",\"status\":\"fail\",\"timer_ticks\":"
-        });
-        self.push_u64_dec(timer_ticks);
-        self.push_bytes(b",\"ns\":");
-        self.push_u64_dec(ns);
+        };
+        self.kv_dec(st, timer_ticks);
+        self.kv_dec(b",\"ns\":", ns);
         self.push_bytes(b"}\n");
-        if self.len > start {
-            hal.put_bytes(&self.payload[start..self.len]);
-        }
+        self.flush_line(hal, start);
     }
 
     pub fn emit_fault(
@@ -160,20 +162,13 @@ impl CrashLogRing {
         restarted_us: u64,
     ) {
         let start = self.len;
-        self.push_bytes(b"{\"event\":\"fault\",\"task\":\"");
-        self.push_bytes(task);
-        self.push_bytes(b"\",\"cause\":\"");
-        self.push_bytes(cause);
-        self.push_bytes(b"\",\"pc\":\"");
-        self.push_u64_hex(pc);
-        self.push_bytes(b"\",\"fault_addr\":\"");
-        self.push_u64_hex(fault_addr);
-        self.push_bytes(b"\",\"restarted_us\":");
-        self.push_u64_dec(restarted_us);
+        self.kv_str(b"{\"event\":\"fault\",\"task\":\"", task);
+        self.kv_str(b"\",\"cause\":\"", cause);
+        self.kv_hex(b"\",\"pc\":\"", pc);
+        self.kv_hex(b"\",\"fault_addr\":\"", fault_addr);
+        self.kv_dec(b"\",\"restarted_us\":", restarted_us);
         self.push_bytes(b"}\n");
-        if self.len > start {
-            hal.put_bytes(&self.payload[start..self.len]);
-        }
+        self.flush_line(hal, start);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -194,31 +189,21 @@ impl CrashLogRing {
         ui_fb_crc32c: u64,
     ) {
         let start = self.len;
-        self.push_bytes(if pass {
+        let head = if pass {
             b"{\"event\":\"summary\",\"status\":\"pass\",\"boot_to_ui_us\":"
         } else {
             b"{\"event\":\"summary\",\"status\":\"fail\",\"boot_to_ui_us\":"
-        });
-        self.push_u64_dec(boot_to_ui_us);
-        self.push_bytes(b",\"ipc_rt_timer_ticks\":");
-        self.push_u64_dec(ipc_rt_ticks);
-        self.push_bytes(b",\"ipc_rt_ns\":");
-        self.push_u64_dec(ipc_rt_ns);
-        self.push_bytes(b",\"timer_freq_hz\":");
-        self.push_u64_dec(timer_freq_hz);
-        self.push_bytes(b",\"img_bytes\":");
-        self.push_u64_dec(img_bytes);
-        self.push_bytes(b",\"hw_el0_entries\":");
-        self.push_u64_dec(hw.el0_entries);
-        self.push_bytes(b",\"hw_svc_traps\":");
-        self.push_u64_dec(hw.svc_traps);
-        self.push_bytes(b",\"hw_ttbr0_or_cr3_switches\":");
-        self.push_u64_dec(hw.ttbr0_or_cr3_switches);
-        self.push_bytes(b",\"hw_data_aborts_caught\":");
-        self.push_u64_dec(hw.data_aborts_caught);
-        self.push_bytes(b",\"nvme_bar0_phys\":\"");
-        self.push_u64_hex(nvme_bar_phys);
-        self.push_bytes(b"\",\"nvme_serial\":\"");
+        };
+        self.kv_dec(head, boot_to_ui_us);
+        self.kv_dec(b",\"ipc_rt_timer_ticks\":", ipc_rt_ticks);
+        self.kv_dec(b",\"ipc_rt_ns\":", ipc_rt_ns);
+        self.kv_dec(b",\"timer_freq_hz\":", timer_freq_hz);
+        self.kv_dec(b",\"img_bytes\":", img_bytes);
+        self.kv_dec(b",\"hw_el0_entries\":", hw.el0_entries);
+        self.kv_dec(b",\"hw_svc_traps\":", hw.svc_traps);
+        self.kv_dec(b",\"hw_ttbr0_or_cr3_switches\":", hw.ttbr0_or_cr3_switches);
+        self.kv_dec(b",\"hw_data_aborts_caught\":", hw.data_aborts_caught);
+        self.kv_hex(b",\"nvme_bar0_phys\":\"", nvme_bar_phys);
         let mut s_len = 0;
         while s_len < nvme_serial.len() && nvme_serial[s_len] >= 0x20 && nvme_serial[s_len] <= 0x7E
         {
@@ -227,17 +212,12 @@ impl CrashLogRing {
         while s_len > 0 && nvme_serial[s_len - 1] == b' ' {
             s_len -= 1;
         }
-        self.push_bytes(&nvme_serial[..s_len]);
-        self.push_bytes(b"\",\"nvme_sector0_crc32c\":\"");
-        self.push_u64_hex(nvme_crc32c);
-        self.push_bytes(b"\",\"nvme_respawn_crc32c\":\"");
-        self.push_u64_hex(nvme_crc32c_respawn);
-        self.push_bytes(b"\",\"ui_fb_crc32c\":\"");
-        self.push_u64_hex(ui_fb_crc32c);
+        self.kv_str(b"\",\"nvme_serial\":\"", &nvme_serial[..s_len]);
+        self.kv_hex(b"\",\"nvme_sector0_crc32c\":\"", nvme_crc32c);
+        self.kv_hex(b"\",\"nvme_respawn_crc32c\":\"", nvme_crc32c_respawn);
+        self.kv_hex(b"\",\"ui_fb_crc32c\":\"", ui_fb_crc32c);
         self.push_bytes(b"\"}\n");
-        if self.len > start {
-            hal.put_bytes(&self.payload[start..self.len]);
-        }
+        self.flush_line(hal, start);
     }
 
     /// Flush sealed header + payload to a physical warm-reset RAM region when configured.
@@ -255,13 +235,10 @@ impl CrashLogRing {
         let max_payload = (region_len as usize - CrashLogHeader::SIZE).min(self.len);
         // SAFETY: `phys_addr` is identity-mapped reserved warm-reset RAM provided by validated `BootInfo`.
         unsafe {
-            let hdr_ptr = phys_addr as *mut CrashLogHeader;
-            core::ptr::write_volatile(hdr_ptr, self.header);
+            core::ptr::write_volatile(phys_addr as *mut CrashLogHeader, self.header);
             let dst = (phys_addr as usize + CrashLogHeader::SIZE) as *mut u8;
-            let mut i = 0;
-            while i < max_payload {
-                core::ptr::write_volatile(dst.add(i), self.payload[i]);
-                i += 1;
+            for (i, &b) in self.payload[..max_payload].iter().enumerate() {
+                core::ptr::write_volatile(dst.add(i), b);
             }
         }
     }

@@ -616,3 +616,11 @@ impl Hal for AArch64Hal {
         let _ = reboot;
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn vm_hypervisor_available() -> bool {
+    let el: u64;
+    // SAFETY: Reading CurrentEL system register is side-effect free at EL1/EL2.
+    unsafe { asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack, preserves_flags)); }
+    ((el >> 2) & 0x3) == 2
+}

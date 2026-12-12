@@ -28,22 +28,45 @@ pub const SHARED_FB_PAGES: usize = 304; // 1,245,184 bytes (> 640*480*4 = 1,228,
 
 /// Shared page mapped RW at `USER_BOOT_PAGE_VA` in every EL0/Ring-3 Space.
 #[repr(C, align(4096))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct UserBootPage {
     pub magic: u64,
     pub role: u64,
     pub timer_freq_hz: u64,
     pub cap_self_thread: u32,
     pub cap_self_space: u32,
-    pub cap_ep_main: u32, pub cap_ep_aux1: u32, pub cap_ep_aux2: u32, pub cap_ep_aux3: u32,
-    pub cap_fault_ep: u32, pub cap_notify: u32,
-    pub cap_mem0: u32, pub cap_mem1: u32, pub cap_mem2: u32, pub cap_mem3: u32,
-    pub cap_mem4: u32, pub cap_mem5: u32, pub cap_mem6: u32, pub cap_mem7: u32,
-    pub cap_extra0: u32, pub cap_extra1: u32, pub cap_extra2: u32, pub cap_extra3: u32,
-    pub cap_code_rx: u32, pub _pad_cap: u32,
-    pub mmio_va: u64, pub mmio_phys: u64, pub mmio_len: u64,
-    pub dma_va: u64, pub dma_phys: u64, pub dma_len: u64,
-    pub fb_va: u64, pub fb_phys: u64, pub fb_width: u32, pub fb_height: u32, pub fb_stride: u32, pub fb_fmt: u32,
+    pub cap_ep_main: u32,
+    pub cap_ep_aux1: u32,
+    pub cap_ep_aux2: u32,
+    pub cap_ep_aux3: u32,
+    pub cap_fault_ep: u32,
+    pub cap_notify: u32,
+    pub cap_mem0: u32,
+    pub cap_mem1: u32,
+    pub cap_mem2: u32,
+    pub cap_mem3: u32,
+    pub cap_mem4: u32,
+    pub cap_mem5: u32,
+    pub cap_mem6: u32,
+    pub cap_mem7: u32,
+    pub cap_extra0: u32,
+    pub cap_extra1: u32,
+    pub cap_extra2: u32,
+    pub cap_extra3: u32,
+    pub cap_code_rx: u32,
+    pub _pad_cap: u32,
+    pub mmio_va: u64,
+    pub mmio_phys: u64,
+    pub mmio_len: u64,
+    pub dma_va: u64,
+    pub dma_phys: u64,
+    pub dma_len: u64,
+    pub fb_va: u64,
+    pub fb_phys: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_stride: u32,
+    pub fb_fmt: u32,
     pub shared_fb_va: u64,
     pub shared_fb_len: u64,
     pub bundle_va: u64,
@@ -51,7 +74,6 @@ pub struct UserBootPage {
     pub nvme_bar_found: u64,
     pub boot_id: u64,
     pub hhdm_probe_va: u64,
-    // Output telemetry filled by EL0 g-0s-init before invoking SysReset:
     pub report_oracles_mask: u64,
     pub report_ipc_ticks: u64,
     pub report_ipc_ns: u64,
@@ -71,21 +93,11 @@ pub struct UserBootPage {
 }
 
 impl UserBootPage {
-    pub const fn zero() -> Self {
+    pub fn zero() -> Self {
         Self {
-            magic: USER_BOOT_MAGIC, role: 0, timer_freq_hz: 24_000_000,
-            cap_self_thread: 0, cap_self_space: 0, cap_ep_main: 0, cap_ep_aux1: 0, cap_ep_aux2: 0,
-            cap_ep_aux3: 0, cap_fault_ep: 0, cap_notify: 0, cap_mem0: 0, cap_mem1: 0, cap_mem2: 0,
-            cap_mem3: 0, cap_mem4: 0, cap_mem5: 0, cap_mem6: 0, cap_mem7: 0, cap_extra0: 0,
-            cap_extra1: 0, cap_extra2: 0, cap_extra3: 0, cap_code_rx: 0, _pad_cap: 0,
-            mmio_va: 0, mmio_phys: 0, mmio_len: 0, dma_va: 0, dma_phys: 0, dma_len: 0,
-            fb_va: 0, fb_phys: 0, fb_width: 0, fb_height: 0, fb_stride: 0, fb_fmt: 0,
-            shared_fb_va: 0, shared_fb_len: 0, bundle_va: 0, bundle_len: 0, nvme_bar_found: 0,
-            boot_id: 0, hhdm_probe_va: 0, report_oracles_mask: 0, report_ipc_ticks: 0,
-            report_ipc_ns: 0, report_ipc_iters: 0, report_nvme_crc32c: 0, report_nvme_crc32c_respawn: 0,
-            report_nvme_serial: [0u8; 16], report_ui_fb_crc32c: 0, report_restart_us: 0,
-            report_fault_pc: 0, report_fault_far: 0, report_probe_far: 0, report_boot_to_ui_us: 0,
-            report_oracle_ticks: [0u64; 6], report_oracle_ns: [0u64; 6], report_nvme_magic_ok: 0,
+            magic: USER_BOOT_MAGIC,
+            timer_freq_hz: 24_000_000,
+            ..Self::default()
         }
     }
 }
@@ -96,12 +108,12 @@ pub struct El0RunReport {
     pub nvme_dev: Option<PciNvmeDevice>,
 }
 
-fn read_phys_struct<T: Copy>(phys: u64) -> T {
+fn read_phys<T: Copy>(phys: u64) -> T {
     // SAFETY: `phys` points to identity-mapped kernel RAM allocated from FramePool or verified BootInfo.
     unsafe { core::ptr::read_volatile(phys as *const T) }
 }
 
-fn write_phys_struct<T>(phys: u64, val: T) {
+fn write_phys<T>(phys: u64, val: T) {
     // SAFETY: `phys` points to a page-aligned frame allocated from FramePool in identity-mapped RAM.
     unsafe { core::ptr::write_volatile(phys as *mut T, val) }
 }
@@ -116,31 +128,20 @@ fn copy_phys(dst: u64, src: u64, len: usize) {
     unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) }
 }
 
-fn r16(base: u64, off: usize) -> u16 {
-    let b: [u8; 2] = read_phys_struct(base + off as u64);
-    u16::from_le_bytes(b)
+fn r16(b: u64, o: usize) -> u16 {
+    u16::from_le_bytes(read_phys(b + o as u64))
 }
-fn r32(base: u64, off: usize) -> u32 {
-    let b: [u8; 4] = read_phys_struct(base + off as u64);
-    u32::from_le_bytes(b)
+fn r32(b: u64, o: usize) -> u32 {
+    u32::from_le_bytes(read_phys(b + o as u64))
 }
-fn r64(base: u64, off: usize) -> u64 {
-    let b: [u8; 8] = read_phys_struct(base + off as u64);
-    u64::from_le_bytes(b)
+fn r64(b: u64, o: usize) -> u64 {
+    u64::from_le_bytes(read_phys(b + o as u64))
 }
 
 fn name_matches(raw: &[u8; 32], target: &[u8]) -> bool {
-    if target.len() > 32 {
-        return false;
-    }
-    let mut i = 0;
-    while i < target.len() {
-        if raw[i] != target[i] {
-            return false;
-        }
-        i += 1;
-    }
-    target.len() == 32 || raw[target.len()] == 0
+    target.len() <= 32
+        && raw[..target.len()] == *target
+        && (target.len() == 32 || raw[target.len()] == 0)
 }
 
 /// Locates an ELF component inside the signed `g-0s.img` flat bundle.
@@ -148,32 +149,28 @@ pub fn find_component_elf(bundle_phys: u64, bundle_len: u64, name: &[u8]) -> Opt
     if bundle_phys == 0 || bundle_len < 4096 {
         return None;
     }
-    let hdr: ImgHeader = read_phys_struct(bundle_phys);
+    let hdr: ImgHeader = read_phys(bundle_phys);
     if hdr.magic != IMG_MAGIC || hdr.abi_schema_hash != ABI_SCHEMA_HASH {
         return None;
     }
-    let count = hdr.component_count.min(32);
-    let mut i = 0u32;
-    while i < count {
-        let off = (hdr.entries_offset as u64)
-            + (i as u64) * (core::mem::size_of::<ComponentEntry>() as u64);
-        if off + (core::mem::size_of::<ComponentEntry>() as u64) > bundle_len {
+    let entry_sz = core::mem::size_of::<ComponentEntry>() as u64;
+    for i in 0..hdr.component_count.min(32) {
+        let off = (hdr.entries_offset as u64) + (i as u64) * entry_sz;
+        if off + entry_sz > bundle_len {
             return None;
         }
-        let e: ComponentEntry = read_phys_struct(bundle_phys + off);
+        let e: ComponentEntry = read_phys(bundle_phys + off);
         if e.abi_schema_hash == ABI_SCHEMA_HASH
             && name_matches(&e.name, name)
             && e.offset.saturating_add(e.len) <= bundle_len
         {
             return Some((bundle_phys + e.offset, e.len as usize));
         }
-        i += 1;
     }
     None
 }
 
-/// Loads all `PT_LOAD` segments of an ELF64 into `space_id`'s hardware 4-level page table
-/// enforcing strict hardware W^X (`UXN`/`PXN` on AArch64, `NX` on x86_64).
+/// Loads all `PT_LOAD` segments of an ELF64 into `space_id`'s hardware 4-level page table enforcing W^X.
 pub fn load_user_elf(
     kernel: &mut Kernel,
     hal: &mut dyn Hal,
@@ -181,125 +178,74 @@ pub fn load_user_elf(
     elf_phys: u64,
     elf_len: usize,
 ) -> Result<u64, SysError> {
-    if elf_len < 64 {
+    if elf_len < 64 || &read_phys::<[u8; 4]>(elf_phys) != b"\x7FELF" {
         return Err(SysError::InvalidArg);
     }
-    let magic: [u8; 4] = read_phys_struct(elf_phys);
-    if &magic != b"\x7FELF" {
-        return Err(SysError::InvalidArg);
-    }
-    let entry = r64(elf_phys, 24);
-    let phoff = r64(elf_phys, 32) as usize;
-    let phentsize = r16(elf_phys, 54) as usize;
-    let phnum = r16(elf_phys, 56) as usize;
+    let (entry, phoff, phentsize, phnum) = (
+        r64(elf_phys, 24),
+        r64(elf_phys, 32) as usize,
+        r16(elf_phys, 54) as usize,
+        r16(elf_phys, 56) as usize,
+    );
     let root_pa = kernel.spaces[space_id].root_pa;
-
-    let mut i = 0;
-    while i < phnum {
+    for i in 0..phnum {
         let off = phoff + i * phentsize;
         if off + 56 > elf_len {
             return Err(SysError::InvalidArg);
         }
-        if r32(elf_phys, off) == 1 {
-            let p_flags = r32(elf_phys, off + 4);
-            let p_offset = r64(elf_phys, off + 8);
-            let p_vaddr = r64(elf_phys, off + 16);
-            let p_filesz = r64(elf_phys, off + 32);
-            let p_memsz = r64(elf_phys, off + 40);
-            if p_offset.saturating_add(p_filesz) > elf_len as u64 || p_memsz < p_filesz {
-                return Err(SysError::InvalidArg);
-            }
-            let is_exec = (p_flags & 1) != 0;
-            let is_write = (p_flags & 2) != 0;
-            if is_exec && is_write {
-                return Err(SysError::InvalidRights);
-            }
-            let rights = if is_exec {
-                CapRights::READ.union(CapRights::EXEC)
-            } else if is_write {
-                CapRights::READ.union(CapRights::WRITE)
-            } else {
-                CapRights::READ
-            };
-
-            let seg_va_start = p_vaddr & !0xFFF;
-            let seg_va_end = align_up(p_vaddr.saturating_add(p_memsz), PAGE_SIZE);
-            let mut va = seg_va_start;
-            while va < seg_va_end {
-                let frame_pa = kernel.frames.alloc_frame()?;
-                zero_phys(frame_pa, PAGE_SIZE as usize);
-                let file_va_end = p_vaddr.saturating_add(p_filesz);
-                let copy_start = va.max(p_vaddr);
-                let copy_end = (va + PAGE_SIZE).min(file_va_end);
-                if copy_end > copy_start {
-                    let dst_off = copy_start - va;
-                    let src_off = p_offset + (copy_start - p_vaddr);
-                    copy_phys(
-                        frame_pa + dst_off,
-                        elf_phys + src_off,
-                        (copy_end - copy_start) as usize,
-                    );
-                }
-                hal.map_page_with_pool(root_pa, va, frame_pa, rights, &mut kernel.frames)?;
-                kernel.spaces[space_id].mapped_pages =
-                    kernel.spaces[space_id].mapped_pages.saturating_add(1);
-                va += PAGE_SIZE;
-            }
+        if r32(elf_phys, off) != 1 {
+            continue;
         }
-        i += 1;
+        let (p_flags, p_offset, p_vaddr, p_filesz, p_memsz) = (
+            r32(elf_phys, off + 4),
+            r64(elf_phys, off + 8),
+            r64(elf_phys, off + 16),
+            r64(elf_phys, off + 32),
+            r64(elf_phys, off + 40),
+        );
+        if p_offset.saturating_add(p_filesz) > elf_len as u64 || p_memsz < p_filesz {
+            return Err(SysError::InvalidArg);
+        }
+        let (is_exec, is_write) = ((p_flags & 1) != 0, (p_flags & 2) != 0);
+        if is_exec && is_write {
+            return Err(SysError::InvalidRights);
+        }
+        let extra = if is_exec {
+            CapRights::EXEC
+        } else if is_write {
+            CapRights::WRITE
+        } else {
+            CapRights::NONE
+        };
+        let rights = CapRights::READ.union(extra);
+        let mut va = p_vaddr & !0xFFF;
+        let seg_va_end = align_up(p_vaddr.saturating_add(p_memsz), PAGE_SIZE);
+        while va < seg_va_end {
+            let frame_pa = kernel.frames.alloc_frame()?;
+            zero_phys(frame_pa, PAGE_SIZE as usize);
+            let copy_start = va.max(p_vaddr);
+            let copy_end = (va + PAGE_SIZE).min(p_vaddr.saturating_add(p_filesz));
+            if copy_end > copy_start {
+                copy_phys(
+                    frame_pa + (copy_start - va),
+                    elf_phys + p_offset + (copy_start - p_vaddr),
+                    (copy_end - copy_start) as usize,
+                );
+            }
+            hal.map_page_with_pool(root_pa, va, frame_pa, rights, &mut kernel.frames)?;
+            kernel.spaces[space_id].mapped_pages =
+                kernel.spaces[space_id].mapped_pages.saturating_add(1);
+            va += PAGE_SIZE;
+        }
     }
     hal.flush_icache();
     Ok(entry)
 }
 
-fn alloc_user_space(kernel: &mut Kernel, hal: &mut dyn Hal) -> Result<usize, SysError> {
-    let mut sid = None;
-    let mut i = 1; // Space 0 is kernel
-    while i < MAX_SPACES {
-        if !kernel.spaces[i].allocated {
-            sid = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    let sid = sid.ok_or(SysError::OutOfMemory)?;
-    let root_pa = kernel.frames.alloc_frame()?;
-    hal.init_user_space_root(root_pa, &mut kernel.frames)?;
-    kernel.spaces[sid].allocated = true;
-    kernel.spaces[sid].root_pa = root_pa;
-    kernel.spaces[sid].mapped_pages = 0;
-    Ok(sid)
-}
-
-fn alloc_user_thread(
-    kernel: &mut Kernel,
-    sid: usize,
-    entry: u64,
-    sp: u64,
-    arg: u64,
-    prio: u8,
-) -> Result<usize, SysError> {
-    let mut tid = None;
-    let mut i = 1;
-    while i < MAX_THREADS {
-        if kernel.threads[i].state == ThreadState::Empty {
-            tid = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    let tid = tid.ok_or(SysError::OutOfMemory)?;
-    kernel.threads[tid].state = ThreadState::Ready;
-    kernel.threads[tid].space_id = sid;
-    kernel.threads[tid].entry = entry;
-    kernel.threads[tid].sp = sp;
-    kernel.threads[tid].arg = arg;
-    kernel.threads[tid].prio = prio;
-    kernel.threads[tid].tf = TrapFrame::zero();
-    kernel.threads[tid].tf.pc = entry;
-    kernel.threads[tid].tf.sp = sp;
-    kernel.threads[tid].tf.regs[0] = arg;
-    Ok(tid)
+fn alloc_zero(k: &mut Kernel, pages: usize) -> Result<u64, SysError> {
+    let pa = k.frames.alloc_contiguous(pages)?;
+    zero_phys(pa, pages * PAGE_SIZE as usize);
+    Ok(pa)
 }
 
 fn spawn_component(
@@ -312,74 +258,89 @@ fn spawn_component(
 ) -> Result<(usize, usize, u64), SysError> {
     let (elf_phys, elf_len) =
         find_component_elf(bundle_phys, bundle_len, name).ok_or(SysError::InvalidArg)?;
-    let sid = alloc_user_space(kernel, hal)?;
-    let entry = load_user_elf(kernel, hal, sid, elf_phys, elf_len)?;
-    let root_pa = kernel.spaces[sid].root_pa;
+    let sid = (1..MAX_SPACES)
+        .find(|&i| !kernel.spaces[i].allocated)
+        .ok_or(SysError::OutOfMemory)?;
+    let root_pa = kernel.frames.alloc_frame()?;
+    hal.init_user_space_root(root_pa, &mut kernel.frames)?;
+    kernel.spaces[sid].allocated = true;
+    kernel.spaces[sid].root_pa = root_pa;
+    kernel.spaces[sid].mapped_pages = 0;
 
-    // Map 64 KiB RW stack (strictly non-exec)
-    let stack_pa = kernel.frames.alloc_contiguous(USER_STACK_PAGES)?;
-    zero_phys(stack_pa, USER_STACK_PAGES * (PAGE_SIZE as usize));
-    let mut p = 0usize;
-    while p < USER_STACK_PAGES {
+    let entry = load_user_elf(kernel, hal, sid, elf_phys, elf_len)?;
+    let rw = CapRights::READ.union(CapRights::WRITE);
+    let stack_pa = alloc_zero(kernel, USER_STACK_PAGES)?;
+    for p in 0..USER_STACK_PAGES {
         hal.map_page_with_pool(
             root_pa,
             USER_STACK_BASE + (p as u64) * PAGE_SIZE,
             stack_pa + (p as u64) * PAGE_SIZE,
-            CapRights::READ.union(CapRights::WRITE),
+            rw,
             &mut kernel.frames,
         )?;
-        p += 1;
     }
+    let boot_pa = alloc_zero(kernel, 1)?;
+    hal.map_page_with_pool(root_pa, USER_BOOT_PAGE_VA, boot_pa, rw, &mut kernel.frames)?;
 
-    // Map UserBootPage RW at USER_BOOT_PAGE_VA
-    let boot_pa = kernel.frames.alloc_frame()?;
-    zero_phys(boot_pa, PAGE_SIZE as usize);
-    hal.map_page_with_pool(
-        root_pa,
-        USER_BOOT_PAGE_VA,
-        boot_pa,
-        CapRights::READ.union(CapRights::WRITE),
-        &mut kernel.frames,
-    )?;
-
-    let tid = alloc_user_thread(kernel, sid, entry, USER_STACK_TOP, USER_BOOT_PAGE_VA, prio)?;
+    let tid = (1..MAX_THREADS)
+        .find(|&i| kernel.threads[i].state == ThreadState::Empty)
+        .ok_or(SysError::OutOfMemory)?;
+    let t = &mut kernel.threads[tid];
+    t.state = ThreadState::Ready;
+    t.space_id = sid;
+    t.entry = entry;
+    t.sp = USER_STACK_TOP;
+    t.arg = USER_BOOT_PAGE_VA;
+    t.prio = prio;
+    t.tf = TrapFrame::zero();
+    t.tf.pc = entry;
+    t.tf.sp = USER_STACK_TOP;
+    t.tf.regs[0] = USER_BOOT_PAGE_VA;
     Ok((sid, tid, boot_pa))
 }
 
-fn grant_mem_cap(
-    kernel: &mut Kernel,
+fn gcap(
+    k: &mut Kernel,
     sid: usize,
-    pa: u64,
+    ty: CapType,
+    r: CapRights,
+    id: u64,
     len: u64,
-    rights: CapRights,
-) -> Result<CapId, SysError> {
-    kernel.spaces[sid]
-        .caps
-        .alloc_root(CapType::Memory, rights, pa, len)
+) -> Result<u32, SysError> {
+    Ok(k.spaces[sid].caps.alloc_root(ty, r, id, len)?.0)
+}
+
+fn gmem(k: &mut Kernel, sid: usize, pa: u64, len: u64, r: CapRights) -> Result<u32, SysError> {
+    gcap(k, sid, CapType::Memory, r, pa, len)
+}
+
+fn gep(k: &mut Kernel, sid: usize, ep_idx: u64, r: CapRights) -> Result<u32, SysError> {
+    gcap(k, sid, CapType::Endpoint, r, ep_idx, 0)
+}
+
+fn bp_base(
+    k: &mut Kernel,
+    sid: usize,
+    role: u64,
+    ep: u64,
+    sr: CapRights,
+    hal: &dyn Hal,
+) -> Result<UserBootPage, SysError> {
+    let mut b = UserBootPage::zero();
+    b.role = role;
+    b.timer_freq_hz = hal.timer_freq_hz();
+    b.cap_self_space = gcap(k, sid, CapType::Space, CapRights::CTRL, sid as u64, 0)?;
+    b.cap_ep_main = gep(k, sid, ep, sr)?;
+    Ok(b)
 }
 
 fn alloc_ep_idx(kernel: &mut Kernel) -> Result<u64, SysError> {
-    let mut i = 0;
-    while i < crate::ipc::MAX_ENDPOINTS {
-        if !kernel.endpoints[i].allocated {
-            kernel.endpoints[i] = crate::ipc::Endpoint::empty();
-            kernel.endpoints[i].allocated = true;
-            return Ok(i as u64);
-        }
-        i += 1;
-    }
-    Err(SysError::OutOfMemory)
-}
-
-fn grant_ep(
-    kernel: &mut Kernel,
-    sid: usize,
-    ep_idx: u64,
-    rights: CapRights,
-) -> Result<CapId, SysError> {
-    kernel.spaces[sid]
-        .caps
-        .alloc_root(CapType::Endpoint, rights, ep_idx, 0)
+    let i = (0..crate::ipc::MAX_ENDPOINTS)
+        .find(|&i| !kernel.endpoints[i].allocated)
+        .ok_or(SysError::OutOfMemory)?;
+    kernel.endpoints[i] = crate::ipc::Endpoint::empty();
+    kernel.endpoints[i].allocated = true;
+    Ok(i as u64)
 }
 
 fn read_ipc_from_tf(tf: &TrapFrame) -> IpcMsg {
@@ -387,208 +348,112 @@ fn read_ipc_from_tf(tf: &TrapFrame) -> IpcMsg {
         regs: [
             tf.regs[1], tf.regs[2], tf.regs[3], tf.regs[4], tf.regs[5], tf.regs[6],
         ],
-        caps: [
-            CapId((tf.regs[7] & 0xFFFF_FFFF) as u32),
-            CapId(((tf.regs[7] >> 32) & 0xFFFF_FFFF) as u32),
-        ],
+        caps: [CapId(tf.regs[7] as u32), CapId((tf.regs[7] >> 32) as u32)],
     }
 }
 
 fn handle_syscall(kernel: &mut Kernel, hal: &mut dyn Hal, tid: usize) -> Option<u64> {
     let tf = kernel.threads[tid].tf;
-    let num = tf.regs[8] as u32;
-    let Some(sc) = SyscallNum::from_u32(num) else {
+    let a = tf.regs;
+    let Some(sc) = SyscallNum::from_u32(a[8] as u32) else {
         kernel.threads[tid].tf.regs[0] = (SysError::InvalidSyscall as i64) as u64;
         return None;
     };
-
-    match sc {
+    let (c0, c1) = (CapId(a[0] as u32), CapId(a[1] as u32));
+    let res: Result<Option<u64>, SysError> = match sc {
         SyscallNum::Yield => {
-            kernel.threads[tid].tf.regs[0] = 0;
             kernel.threads[tid].state = ThreadState::Ready;
+            Ok(Some(0))
         }
         SyscallNum::ClockNow => {
-            kernel.threads[tid].tf.regs[0] = hal.clock_now_ns();
             kernel.threads[tid].tf.regs[1] = hal.read_cycles();
             kernel.threads[tid].tf.regs[2] = hal.timer_freq_hz();
+            Ok(Some(hal.clock_now_ns()))
         }
-        SyscallNum::IpcCall => {
-            let ep = CapId(tf.regs[0] as u32);
-            let msg = read_ipc_from_tf(&tf);
-            let timeout = tf.regs[9];
-            match kernel.sys_ipc_call(tid, ep, msg, timeout) {
-                Ok(Some(rep)) => {
+        SyscallNum::IpcCall => kernel
+            .sys_ipc_call(tid, c0, read_ipc_from_tf(&tf), a[9])
+            .map(|r| {
+                if let Some(rep) = r {
                     write_ipc_to_tf(&mut kernel.threads[tid].tf, &rep);
                     kernel.threads[tid].state = ThreadState::Ready;
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    kernel.threads[tid].tf.regs[0] = (e as i64) as u64;
-                }
-            }
-        }
-        SyscallNum::IpcReplyRecv => {
-            let ep = CapId((tf.regs[0] & 0xFFFF_FFFF) as u32);
-            let has_reply = (tf.regs[0] >> 32) != 0;
-            let rep = if has_reply {
-                Some(read_ipc_from_tf(&tf))
-            } else {
                 None
-            };
-            match kernel.sys_ipc_reply_recv(tid, ep, rep) {
-                Ok(Some(req)) => write_ipc_to_tf(&mut kernel.threads[tid].tf, &req),
-                Ok(None) => {}
-                Err(e) => {
-                    kernel.threads[tid].tf.regs[0] = (e as i64) as u64;
+            }),
+        SyscallNum::IpcReplyRecv => {
+            let rep = ((a[0] >> 32) != 0).then(|| read_ipc_from_tf(&tf));
+            kernel.sys_ipc_reply_recv(tid, c0, rep).map(|r| {
+                if let Some(req) = r {
+                    write_ipc_to_tf(&mut kernel.threads[tid].tf, &req);
                 }
-            }
+                None
+            })
         }
-        SyscallNum::Notify => {
-            let cap = CapId(tf.regs[0] as u32);
-            let bits = tf.regs[1];
-            kernel.threads[tid].tf.regs[0] = match kernel.sys_notify(tid, cap, bits, hal) {
-                Ok(()) => 0,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::Wait => {
-            let cap = CapId(tf.regs[0] as u32);
-            let timeout = tf.regs[1];
-            match kernel.sys_wait(tid, cap, timeout) {
-                Ok(bits) => kernel.threads[tid].tf.regs[0] = bits,
-                Err(SysError::WouldBlock) => {}
-                Err(e) => kernel.threads[tid].tf.regs[0] = (e as i64) as u64,
-            }
-        }
-        SyscallNum::CapDerive => {
-            let res = kernel.sys_cap_derive(
-                tid,
-                CapId(tf.regs[0] as u32),
-                tf.regs[1] as u32,
-                CapRights(tf.regs[2] as u32),
-            );
-            kernel.threads[tid].tf.regs[0] = match res {
-                Ok(c) => c.0 as u64,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::CapRevoke => {
-            let res = kernel.sys_cap_revoke(tid, CapId(tf.regs[0] as u32));
-            kernel.threads[tid].tf.regs[0] = match res {
-                Ok(n) => n as u64,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::MemMap => {
-            let res = kernel.sys_mem_map(
-                tid,
-                CapId(tf.regs[0] as u32),
-                CapId(tf.regs[1] as u32),
-                tf.regs[2],
-                CapRights(tf.regs[3] as u32),
-                hal,
-            );
-            kernel.threads[tid].tf.regs[0] = match res {
-                Ok(()) => 0,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::MemUnmap => {
-            let res = kernel.sys_mem_unmap(
-                tid,
-                CapId(tf.regs[0] as u32),
-                tf.regs[1],
-                tf.regs[2] as u32,
-                hal,
-            );
-            kernel.threads[tid].tf.regs[0] = match res {
-                Ok(()) => 0,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::MemDmaAddr => {
-            let res = kernel.sys_mem_dma_addr(tid, CapId(tf.regs[0] as u32));
-            kernel.threads[tid].tf.regs[0] = match res {
-                Ok(pa) => pa,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::SpaceCreate => {
-            let res = kernel.sys_space_create_hw(
-                tid,
-                CapId(tf.regs[0] as u32),
-                CapId(tf.regs[1] as u32),
-                hal,
-            );
-            match res {
-                Ok((c, child_ep)) => {
-                    kernel.threads[tid].tf.regs[0] = c.0 as u64;
-                    kernel.threads[tid].tf.regs[1] = child_ep.0 as u64;
-                }
-                Err(e) => kernel.threads[tid].tf.regs[0] = (e as i64) as u64,
-            }
-        }
-        SyscallNum::ThreadCreate => {
-            let res = kernel.sys_thread_create(
-                tid,
-                CapId(tf.regs[0] as u32),
-                CapId(tf.regs[1] as u32),
-                tf.regs[2],
-                tf.regs[3],
-                tf.regs[4],
-                (tf.regs[5] & 0xFF) as u8,
-            );
-            kernel.threads[tid].tf.regs[0] = match res {
-                Ok(c) => c.0 as u64,
-                Err(e) => (e as i64) as u64,
-            };
-        }
-        SyscallNum::ThreadCtrl => {
-            let cap = CapId(tf.regs[0] as u32);
-            let Some(op) = ThreadCtrlOp::from_u32(tf.regs[1] as u32) else {
-                kernel.threads[tid].tf.regs[0] = (SysError::InvalidArg as i64) as u64;
-                return None;
-            };
-            let arg = tf.regs[2];
-            match kernel.sys_thread_ctrl(tid, cap, op, arg, hal) {
+        SyscallNum::Notify => kernel.sys_notify(tid, c0, a[1], hal).map(|()| Some(0)),
+        SyscallNum::Wait => match kernel.sys_wait(tid, c0, a[1]) {
+            Ok(bits) => Ok(Some(bits)),
+            Err(SysError::WouldBlock) => Ok(None),
+            Err(e) => Err(e),
+        },
+        SyscallNum::CapDerive => kernel
+            .sys_cap_derive(tid, c0, a[1] as u32, CapRights(a[2] as u32))
+            .map(|c| Some(c.0 as u64)),
+        SyscallNum::CapRevoke => kernel.sys_cap_revoke(tid, c0).map(|n| Some(n as u64)),
+        SyscallNum::MemMap => kernel
+            .sys_mem_map(tid, c0, c1, a[2], CapRights(a[3] as u32), hal)
+            .map(|()| Some(0)),
+        SyscallNum::MemUnmap => kernel
+            .sys_mem_unmap(tid, c0, a[1], a[2] as u32, hal)
+            .map(|()| Some(0)),
+        SyscallNum::MemDmaAddr => kernel.sys_mem_dma_addr(tid, c0).map(Some),
+        SyscallNum::SpaceCreate => kernel.sys_space_create_hw(tid, c0, c1, hal).map(|(c, ep)| {
+            kernel.threads[tid].tf.regs[1] = ep.0 as u64;
+            Some(c.0 as u64)
+        }),
+        SyscallNum::ThreadCreate => kernel
+            .sys_thread_create(tid, c0, c1, a[2], a[3], a[4], (a[5] & 0xFF) as u8)
+            .map(|c| Some(c.0 as u64)),
+        SyscallNum::ThreadCtrl => match ThreadCtrlOp::from_u32(a[1] as u32) {
+            None => Err(SysError::InvalidArg),
+            Some(op) => match kernel.sys_thread_ctrl(tid, c0, op, a[2], hal) {
+                Ok(val) if op == ThreadCtrlOp::SysReset => return Some(val),
                 Ok(val) => {
-                    if op == ThreadCtrlOp::SysReset {
-                        return Some(val);
-                    }
-                    kernel.threads[tid].tf.regs[0] = val;
                     if op == ThreadCtrlOp::ReadFaultRegs {
-                        if let Ok(sid) = kernel.thread_space(tid) {
-                            if let Ok(slot) = kernel.spaces[sid].caps.lookup(cap) {
-                                let target = slot.object_id as usize;
-                                if target < MAX_THREADS {
-                                    kernel.threads[tid].tf.regs[1] =
-                                        kernel.threads[target].fault.fault_addr;
-                                    kernel.threads[tid].tf.regs[2] =
-                                        kernel.threads[target].fault.cause as u64;
+                        if let Ok(s) = kernel.thread_space(tid) {
+                            if let Ok(sl) = kernel.spaces[s].caps.lookup(c0) {
+                                let t = sl.object_id as usize;
+                                if t < MAX_THREADS {
+                                    let f = kernel.threads[t].fault;
+                                    kernel.threads[tid].tf.regs[1] = f.fault_addr;
+                                    kernel.threads[tid].tf.regs[2] = f.cause as u64;
                                 }
                             }
                         }
                     }
+                    Ok(Some(val))
                 }
-                Err(e) => kernel.threads[tid].tf.regs[0] = (e as i64) as u64,
-            }
-        }
+                Err(e) => Err(e),
+            },
+        },
         SyscallNum::EarlySerial => {
-            let len = (tf.regs[0] as usize).min(40);
+            let len = (a[0] as usize).min(40);
             let mut buf = [0u8; 40];
-            let mut r = 0usize;
-            while r < 5 {
-                let bytes = tf.regs[1 + r].to_le_bytes();
-                let mut b = 0;
-                while b < 8 {
-                    buf[r * 8 + b] = bytes[b];
-                    b += 1;
-                }
-                r += 1;
+            for r in 0..5 {
+                buf[r * 8..(r + 1) * 8].copy_from_slice(&a[1 + r].to_le_bytes());
             }
             hal.put_bytes(&buf[..len]);
-            kernel.threads[tid].tf.regs[0] = len as u64;
+            Ok(Some(len as u64))
         }
+        SyscallNum::IommuCtrl => kernel
+            .sys_iommu_ctrl(tid, a[0] as u32, a[1], a[2], a[3])
+            .map(Some),
+        SyscallNum::VmEnter => kernel.sys_vm_enter(tid, c0, a[1], a[2]).map(Some),
+        SyscallNum::RestrictedEnter => kernel.sys_restricted_enter(tid, c0, a[1]).map(Some),
+        SyscallNum::WaitMany => kernel.sys_wait_many(tid, a[0], a[1] as u32, a[2]).map(Some),
+    };
+    match res {
+        Ok(Some(v)) => kernel.threads[tid].tf.regs[0] = v,
+        Ok(None) => {}
+        Err(e) => kernel.threads[tid].tf.regs[0] = (e as i64) as u64,
     }
     None
 }
@@ -596,23 +461,41 @@ fn handle_syscall(kernel: &mut Kernel, hal: &mut dyn Hal, tid: usize) -> Option<
 fn handle_user_fault(kernel: &mut Kernel, tid: usize, far: u64, esr: u64) {
     let pc = kernel.threads[tid].tf.pc;
     kernel.record_fault(tid, pc, far, esr as u32);
-    if let Some(ep_idx) = kernel.threads[tid].serving_ep.take() {
-        if ep_idx < crate::ipc::MAX_ENDPOINTS {
-            if let Some(caller) = kernel.endpoints[ep_idx].active_caller_tid.take() {
-                if caller < MAX_THREADS
-                    && kernel.threads[caller].state == ThreadState::BlockedIpcSend
-                {
-                    kernel.threads[caller].tf.regs[0] = (SysError::PeerDead as i64) as u64;
-                    kernel.threads[caller].reply_ep = None;
-                    kernel.threads[caller].state = ThreadState::Ready;
-                }
-            }
-        }
+    let Some(ep) = kernel.threads[tid].serving_ep.take().filter(|&e| e < crate::ipc::MAX_ENDPOINTS) else {
+        return;
+    };
+    let Some(caller) = kernel.endpoints[ep].active_caller_tid.take().filter(|&c| c < MAX_THREADS) else {
+        return;
+    };
+    if kernel.threads[caller].state == ThreadState::BlockedIpcSend {
+        kernel.threads[caller].tf.regs[0] = (SysError::PeerDead as i64) as u64;
+        kernel.threads[caller].reply_ep = None;
+        kernel.threads[caller].state = ThreadState::Ready;
     }
 }
 
-/// Boots REAL isolated EL0/Ring-3 userspace (`g-0s-init`, `drv-nvme`, `drv-gop`, `ui-sbm`)
-/// from `g-0s.img`, runs the hardware trap/scheduler loop, and returns the verified report.
+fn fill_nvme_info(
+    k: &mut Kernel,
+    sid: usize,
+    b: &mut UserBootPage,
+    dev: Option<PciNvmeDevice>,
+    dma_pa: u64,
+    mmio_r: CapRights,
+) -> Result<u32, SysError> {
+    b.dma_va = USER_DMA_VA;
+    b.dma_phys = dma_pa;
+    b.dma_len = 16 * PAGE_SIZE;
+    if let Some(d) = dev {
+        b.nvme_bar_found = 1;
+        b.mmio_va = USER_MMIO_VA;
+        b.mmio_phys = d.bar0_phys;
+        b.mmio_len = d.bar0_size;
+        return gmem(k, sid, d.bar0_phys, d.bar0_size, mmio_r);
+    }
+    Ok(0)
+}
+
+/// Boots REAL isolated EL0/Ring-3 userspace from `g-0s.img`, runs the trap/scheduler loop, and returns the report.
 pub fn boot_el0_userspace(
     kernel: &mut Kernel,
     boot_info: &BootInfo,
@@ -621,67 +504,32 @@ pub fn boot_el0_userspace(
     let k_root = hal.init_hw_mmu(&mut kernel.frames)?;
     kernel.spaces[0].root_pa = k_root;
     kernel.threads[0].state = ThreadState::Suspended;
-
     let nvme_dev = discover_nvme_controller(hal.arch_id());
 
-    let nvme_ep = alloc_ep_idx(kernel)?;
-    let gop_ep = alloc_ep_idx(kernel)?;
-    let ui_ep = alloc_ep_idx(kernel)?;
-    let fault_ep = alloc_ep_idx(kernel)?;
-    let respawn_ep = alloc_ep_idx(kernel)?;
-    let test_ep = alloc_ep_idx(kernel)?;
+    let mut eps = [0u64; 6];
+    for e in &mut eps {
+        *e = alloc_ep_idx(kernel)?;
+    }
+    let [nvme_ep, gop_ep, ui_ep, fault_ep, respawn_ep, test_ep] = eps;
+    let (nvme_dma_pa, shared_fb_pa) = (alloc_zero(kernel, 16)?, alloc_zero(kernel, SHARED_FB_PAGES)?);
+    let mut fr = [0u64; 5];
+    for p in &mut fr {
+        *p = kernel.frames.alloc_frame()?;
+    }
+    let [r_sp_budget, r_th_budget, probe_budget, dos_budget, test_mem_pa] = fr;
+    let r_boot_pa = alloc_zero(kernel, 1)?;
+    let (r_code_pa, r_data_pa, r_stack_pa) = (
+        alloc_zero(kernel, 16)?,
+        alloc_zero(kernel, 16)?,
+        alloc_zero(kernel, 16)?,
+    );
 
-    let nvme_dma_pa = kernel.frames.alloc_contiguous(16)?;
-    zero_phys(nvme_dma_pa, 16 * PAGE_SIZE as usize);
-    let shared_fb_pa = kernel.frames.alloc_contiguous(SHARED_FB_PAGES)?;
-    zero_phys(shared_fb_pa, SHARED_FB_PAGES * PAGE_SIZE as usize);
-
-    let r_sp_budget = kernel.frames.alloc_frame()?;
-    let r_th_budget = kernel.frames.alloc_frame()?;
-    let r_code_pa = kernel.frames.alloc_contiguous(16)?;
-    let r_data_pa = kernel.frames.alloc_contiguous(16)?;
-    let r_stack_pa = kernel.frames.alloc_contiguous(16)?;
-    let r_boot_pa = kernel.frames.alloc_frame()?;
-    let probe_budget = kernel.frames.alloc_frame()?;
-    let dos_budget = kernel.frames.alloc_frame()?;
-    let test_mem_pa = kernel.frames.alloc_frame()?;
-    zero_phys(r_code_pa, 16 * PAGE_SIZE as usize);
-    zero_phys(r_data_pa, 16 * PAGE_SIZE as usize);
-    zero_phys(r_stack_pa, 16 * PAGE_SIZE as usize);
-    zero_phys(r_boot_pa, PAGE_SIZE as usize);
-
-    let (init_sid, init_tid, init_boot_pa) = spawn_component(
-        kernel,
-        hal,
-        boot_info.init_bundle_phys,
-        boot_info.init_bundle_len,
-        b"g-0s-init",
-        10,
-    )?;
-    let (nvme_sid, nvme_tid, nvme_boot_pa) = spawn_component(
-        kernel,
-        hal,
-        boot_info.init_bundle_phys,
-        boot_info.init_bundle_len,
-        b"drv-nvme",
-        12,
-    )?;
-    let (gop_sid, _gop_tid, gop_boot_pa) = spawn_component(
-        kernel,
-        hal,
-        boot_info.init_bundle_phys,
-        boot_info.init_bundle_len,
-        b"drv-gop",
-        12,
-    )?;
-    let (ui_sid, _ui_tid, ui_boot_pa) = spawn_component(
-        kernel,
-        hal,
-        boot_info.init_bundle_phys,
-        boot_info.init_bundle_len,
-        b"ui-sbm",
-        11,
-    )?;
+    let (bp, bl) = (boot_info.init_bundle_phys, boot_info.init_bundle_len);
+    let (init_sid, init_tid, init_boot_pa) =
+        spawn_component(kernel, hal, bp, bl, b"g-0s-init", 10)?;
+    let (nvme_sid, nvme_tid, nvme_boot_pa) = spawn_component(kernel, hal, bp, bl, b"drv-nvme", 12)?;
+    let (gop_sid, _gop_tid, gop_boot_pa) = spawn_component(kernel, hal, bp, bl, b"drv-gop", 12)?;
+    let (ui_sid, _ui_tid, ui_boot_pa) = spawn_component(kernel, hal, bp, bl, b"ui-sbm", 11)?;
 
     let rw = CapRights::READ.union(CapRights::WRITE);
     let rx = CapRights::READ.union(CapRights::EXEC);
@@ -689,164 +537,71 @@ pub fn boot_el0_userspace(
     let srg = sr.union(CapRights::GRANT);
     let mmio_r = rw.union(CapRights::MMIO).union(CapRights::GRANT);
     let dma_r = rw.union(CapRights::DMA).union(CapRights::GRANT);
+    let sfb_len = (SHARED_FB_PAGES as u64) * PAGE_SIZE;
 
-    // Space 2 (drv-nvme)
-    let mut nb = UserBootPage::zero();
-    nb.role = 2;
-    nb.timer_freq_hz = hal.timer_freq_hz();
-    nb.cap_self_space = kernel.spaces[nvme_sid]
-        .caps
-        .alloc_root(CapType::Space, CapRights::CTRL, nvme_sid as u64, 0)?
-        .0;
-    nb.cap_ep_main = grant_ep(kernel, nvme_sid, nvme_ep, sr)?.0;
-    nb.cap_mem1 = grant_mem_cap(kernel, nvme_sid, nvme_dma_pa, 16 * PAGE_SIZE, dma_r)?.0;
-    nb.dma_va = USER_DMA_VA;
-    nb.dma_phys = nvme_dma_pa;
-    nb.dma_len = 16 * PAGE_SIZE;
-    if let Some(dev) = nvme_dev {
-        nb.nvme_bar_found = 1;
-        nb.mmio_va = USER_MMIO_VA;
-        nb.mmio_phys = dev.bar0_phys;
-        nb.mmio_len = dev.bar0_size;
-        nb.cap_mem0 = grant_mem_cap(kernel, nvme_sid, dev.bar0_phys, dev.bar0_size, mmio_r)?.0;
+    let mut nb = bp_base(kernel, nvme_sid, 2, nvme_ep, sr, hal)?;
+    nb.cap_mem1 = gmem(kernel, nvme_sid, nvme_dma_pa, 16 * PAGE_SIZE, dma_r)?;
+    nb.cap_mem0 = fill_nvme_info(kernel, nvme_sid, &mut nb, nvme_dev, nvme_dma_pa, mmio_r)?;
+    write_phys(nvme_boot_pa, nb);
+
+    let fb = &boot_info.framebuffer;
+    let mut gb = bp_base(kernel, gop_sid, 3, gop_ep, sr, hal)?;
+    (gb.fb_width, gb.fb_height, gb.fb_stride, gb.fb_fmt) =
+        (fb.width, fb.height, fb.stride, fb.pixel_format);
+    (gb.fb_phys, gb.fb_va, gb.shared_fb_va, gb.shared_fb_len) =
+        (fb.phys_addr, USER_FB_VA, USER_SHARED_FB_VA, sfb_len);
+    if fb.phys_addr != 0 && fb.stride > 0 {
+        let fb_bytes =
+            align_up((fb.stride as u64) * (fb.height as u64) * 4, PAGE_SIZE).min(8 * 1024 * 1024);
+        gb.cap_mem0 = gmem(kernel, gop_sid, fb.phys_addr, fb_bytes, rw)?;
     }
-    write_phys_struct(nvme_boot_pa, nb);
+    gb.cap_mem1 = gmem(kernel, gop_sid, shared_fb_pa, sfb_len, rw)?;
+    write_phys(gop_boot_pa, gb);
 
-    // Space 3 (drv-gop)
-    let mut gb = UserBootPage::zero();
-    gb.role = 3;
-    gb.timer_freq_hz = hal.timer_freq_hz();
-    gb.cap_self_space = kernel.spaces[gop_sid]
-        .caps
-        .alloc_root(CapType::Space, CapRights::CTRL, gop_sid as u64, 0)?
-        .0;
-    gb.cap_ep_main = grant_ep(kernel, gop_sid, gop_ep, sr)?.0;
-    gb.fb_width = boot_info.framebuffer.width;
-    gb.fb_height = boot_info.framebuffer.height;
-    gb.fb_stride = boot_info.framebuffer.stride;
-    gb.fb_fmt = boot_info.framebuffer.pixel_format;
-    gb.fb_phys = boot_info.framebuffer.phys_addr;
-    gb.fb_va = USER_FB_VA;
-    if boot_info.framebuffer.phys_addr != 0 && boot_info.framebuffer.stride > 0 {
-        let fb_bytes = align_up(
-            (boot_info.framebuffer.stride as u64) * (boot_info.framebuffer.height as u64) * 4,
-            PAGE_SIZE,
-        )
-        .min(8 * 1024 * 1024);
-        gb.cap_mem0 = grant_mem_cap(
-            kernel,
-            gop_sid,
-            boot_info.framebuffer.phys_addr,
-            fb_bytes,
-            rw,
-        )?
-        .0;
-    }
-    gb.shared_fb_va = USER_SHARED_FB_VA;
-    gb.shared_fb_len = (SHARED_FB_PAGES as u64) * PAGE_SIZE;
-    gb.cap_mem1 = grant_mem_cap(kernel, gop_sid, shared_fb_pa, gb.shared_fb_len, rw)?.0;
-    write_phys_struct(gop_boot_pa, gb);
+    let mut ub = bp_base(kernel, ui_sid, 4, ui_ep, sr, hal)?;
+    ub.cap_ep_aux1 = gep(kernel, ui_sid, gop_ep, CapRights::SEND)?;
+    ub.fb_width = fb.width.clamp(320, SHARED_FB_MAX_W);
+    ub.fb_height = fb.height.clamp(240, SHARED_FB_MAX_H);
+    (ub.shared_fb_va, ub.shared_fb_len) = (USER_SHARED_FB_VA, sfb_len);
+    ub.cap_mem0 = gmem(kernel, ui_sid, shared_fb_pa, sfb_len, rw)?;
+    write_phys(ui_boot_pa, ub);
 
-    // Space 4 (ui-sbm)
-    let mut ub = UserBootPage::zero();
-    ub.role = 4;
-    ub.timer_freq_hz = hal.timer_freq_hz();
-    ub.cap_self_space = kernel.spaces[ui_sid]
-        .caps
-        .alloc_root(CapType::Space, CapRights::CTRL, ui_sid as u64, 0)?
-        .0;
-    ub.cap_ep_main = grant_ep(kernel, ui_sid, ui_ep, sr)?.0;
-    ub.cap_ep_aux1 = grant_ep(kernel, ui_sid, gop_ep, CapRights::SEND)?.0;
-    ub.fb_width = boot_info.framebuffer.width.clamp(320, SHARED_FB_MAX_W);
-    ub.fb_height = boot_info.framebuffer.height.clamp(240, SHARED_FB_MAX_H);
-    ub.shared_fb_va = USER_SHARED_FB_VA;
-    ub.shared_fb_len = (SHARED_FB_PAGES as u64) * PAGE_SIZE;
-    ub.cap_mem0 = grant_mem_cap(kernel, ui_sid, shared_fb_pa, ub.shared_fb_len, rw)?.0;
-    write_phys_struct(ui_boot_pa, ub);
-
-    // Space 1 (g-0s-init)
-    let mut ib = UserBootPage::zero();
-    ib.role = 1;
-    ib.timer_freq_hz = hal.timer_freq_hz();
+    let mut ib = bp_base(kernel, init_sid, 1, nvme_ep, srg, hal)?;
     ib.boot_id = boot_info.boot_id;
     ib.hhdm_probe_va = if hal.arch_id() == ARCH_AARCH64 {
         0xFFFF_8000_4800_0000
     } else {
         0xFFFF_8000_0020_0000
     };
-    ib.cap_self_thread = kernel.spaces[init_sid]
-        .caps
-        .alloc_root(
-            CapType::Thread,
-            CapRights::CTRL.union(CapRights::RESET),
-            init_tid as u64,
-            0,
-        )?
-        .0;
-    ib.cap_self_space = kernel.spaces[init_sid]
-        .caps
-        .alloc_root(CapType::Space, CapRights::CTRL, init_sid as u64, 0)?
-        .0;
-    ib.cap_ep_main = grant_ep(kernel, init_sid, nvme_ep, srg)?.0;
-    ib.cap_ep_aux1 = grant_ep(kernel, init_sid, gop_ep, srg)?.0;
-    ib.cap_ep_aux2 = grant_ep(kernel, init_sid, ui_ep, srg)?.0;
-    ib.cap_ep_aux3 = grant_ep(kernel, init_sid, respawn_ep, srg)?.0;
-    ib.cap_fault_ep = grant_ep(kernel, init_sid, fault_ep, srg)?.0;
-    ib.cap_notify = kernel
-        .alloc_notify(init_sid, CapRights::SIGNAL.union(CapRights::WAIT))?
-        .0;
-    ib.bundle_va = USER_BUNDLE_VA;
-    ib.bundle_len = boot_info.init_bundle_len;
-    ib.cap_mem0 = grant_mem_cap(
-        kernel,
-        init_sid,
-        boot_info.init_bundle_phys,
-        align_up(boot_info.init_bundle_len, PAGE_SIZE),
-        CapRights::READ,
-    )?
-    .0;
-    ib.cap_mem1 = grant_mem_cap(kernel, init_sid, r_sp_budget, PAGE_SIZE, rw)?.0;
-    ib.cap_mem2 = grant_mem_cap(kernel, init_sid, r_th_budget, PAGE_SIZE, rw)?.0;
-    // Strict W^X capability pair for respawned drv-nvme code frames: RW (write then unmap+revoke) + RX (map into Space 5).
-    ib.cap_mem3 = grant_mem_cap(kernel, init_sid, r_code_pa, 16 * PAGE_SIZE, rw)?.0;
-    ib.cap_code_rx = grant_mem_cap(kernel, init_sid, r_code_pa, 16 * PAGE_SIZE, rx)?.0;
-    ib.cap_mem4 = grant_mem_cap(kernel, init_sid, r_data_pa, 16 * PAGE_SIZE, rw)?.0;
-    ib.cap_mem5 = grant_mem_cap(kernel, init_sid, r_stack_pa, 16 * PAGE_SIZE, rw)?.0;
-    ib.cap_mem6 = grant_mem_cap(kernel, init_sid, r_boot_pa, PAGE_SIZE, rw)?.0;
-    ib.cap_mem7 = grant_mem_cap(
-        kernel,
-        init_sid,
-        test_mem_pa,
-        PAGE_SIZE,
-        rw.union(CapRights::DMA),
-    )?
-    .0;
-    ib.cap_extra0 = kernel.spaces[init_sid]
-        .caps
-        .alloc_root(CapType::Thread, CapRights::CTRL, nvme_tid as u64, 0)?
-        .0;
-    ib.cap_extra1 = grant_mem_cap(kernel, init_sid, probe_budget, PAGE_SIZE, rw)?.0;
-    ib.cap_extra2 = grant_mem_cap(kernel, init_sid, dos_budget, PAGE_SIZE, rw)?.0;
-    ib.cap_extra3 = grant_ep(kernel, init_sid, test_ep, srg)?.0;
-    ib.dma_va = USER_DMA_VA;
-    ib.dma_phys = nvme_dma_pa;
-    ib.dma_len = 16 * PAGE_SIZE;
-    ib.fb_height = grant_mem_cap(kernel, init_sid, nvme_dma_pa, 16 * PAGE_SIZE, dma_r)?.0;
-    if let Some(dev) = nvme_dev {
-        ib.nvme_bar_found = 1;
-        ib.mmio_va = USER_MMIO_VA;
-        ib.mmio_phys = dev.bar0_phys;
-        ib.mmio_len = dev.bar0_size;
-        ib.fb_width = grant_mem_cap(kernel, init_sid, dev.bar0_phys, dev.bar0_size, mmio_r)?.0;
-    }
-    write_phys_struct(init_boot_pa, ib);
+    let cr = CapRights::CTRL.union(CapRights::RESET);
+    let sw = CapRights::SIGNAL.union(CapRights::WAIT);
+    let (bl_al, rdma) = (align_up(bl, PAGE_SIZE), rw.union(CapRights::DMA));
+    ib.cap_self_thread = gcap(kernel, init_sid, CapType::Thread, cr, init_tid as u64, 0)?;
+    ib.cap_ep_aux1 = gep(kernel, init_sid, gop_ep, srg)?;
+    ib.cap_ep_aux2 = gep(kernel, init_sid, ui_ep, srg)?;
+    ib.cap_ep_aux3 = gep(kernel, init_sid, respawn_ep, srg)?;
+    ib.cap_fault_ep = gep(kernel, init_sid, fault_ep, srg)?;
+    ib.cap_notify = kernel.alloc_notify(init_sid, sw)?.0;
+    (ib.bundle_va, ib.bundle_len) = (USER_BUNDLE_VA, bl);
+    ib.cap_mem0 = gmem(kernel, init_sid, bp, bl_al, CapRights::READ)?;
+    ib.cap_mem1 = gmem(kernel, init_sid, r_sp_budget, PAGE_SIZE, rw)?;
+    ib.cap_mem2 = gmem(kernel, init_sid, r_th_budget, PAGE_SIZE, rw)?;
+    ib.cap_mem3 = gmem(kernel, init_sid, r_code_pa, 16 * PAGE_SIZE, rw)?;
+    ib.cap_code_rx = gmem(kernel, init_sid, r_code_pa, 16 * PAGE_SIZE, rx)?;
+    ib.cap_mem4 = gmem(kernel, init_sid, r_data_pa, 16 * PAGE_SIZE, rw)?;
+    ib.cap_mem5 = gmem(kernel, init_sid, r_stack_pa, 16 * PAGE_SIZE, rw)?;
+    ib.cap_mem6 = gmem(kernel, init_sid, r_boot_pa, PAGE_SIZE, rw)?;
+    ib.cap_mem7 = gmem(kernel, init_sid, test_mem_pa, PAGE_SIZE, rdma)?;
+    ib.cap_extra0 = gcap(kernel, init_sid, CapType::Thread, CapRights::CTRL, nvme_tid as u64, 0)?;
+    ib.cap_extra1 = gmem(kernel, init_sid, probe_budget, PAGE_SIZE, rw)?;
+    ib.cap_extra2 = gmem(kernel, init_sid, dos_budget, PAGE_SIZE, rw)?;
+    ib.cap_extra3 = gep(kernel, init_sid, test_ep, srg)?;
+    ib.fb_height = gmem(kernel, init_sid, nvme_dma_pa, 16 * PAGE_SIZE, dma_r)?;
+    ib.fb_width = fill_nvme_info(kernel, init_sid, &mut ib, nvme_dev, nvme_dma_pa, mmio_r)?;
+    write_phys(init_boot_pa, ib);
 
-    // Run real hardware EL0/Ring-3 scheduler loop!
-    let mut cur_tid = 0usize;
-    let mut steps = 0u32;
-    let mut clean_exit = false;
-    while steps < 200_000 {
-        steps += 1;
+    let (mut cur_tid, mut clean_exit) = (0usize, false);
+    for _ in 0..200_000 {
         let Some(next) = kernel.scheduler.pick_next(&kernel.threads, cur_tid) else {
             break;
         };
@@ -856,11 +611,8 @@ pub fn boot_el0_userspace(
         cur_tid = next;
         kernel.current_tid = next;
         kernel.threads[next].state = ThreadState::Running;
-        let sid = kernel.threads[next].space_id;
-        let root_pa = kernel.spaces[sid].root_pa;
-        hal.switch_address_space(root_pa);
-        let trap = hal.enter_user(&mut kernel.threads[next].tf);
-        match trap {
+        hal.switch_address_space(kernel.spaces[kernel.threads[next].space_id].root_pa);
+        match hal.enter_user(&mut kernel.threads[next].tf) {
             UserTrap::Svc => {
                 if kernel.threads[next].state == ThreadState::Running {
                     kernel.threads[next].state = ThreadState::Ready;
@@ -870,14 +622,15 @@ pub fn boot_el0_userspace(
                     break;
                 }
             }
-            UserTrap::DataAbort { far, esr } | UserTrap::InstAbort { far, esr } => {
+            trap => {
+                let (far, esr) = match trap {
+                    UserTrap::DataAbort { far, esr } | UserTrap::InstAbort { far, esr } => {
+                        (far, esr)
+                    }
+                    UserTrap::IllegalInst { esr } | UserTrap::Unknown { esr } => (0, esr),
+                    UserTrap::Svc => unreachable!(),
+                };
                 handle_user_fault(kernel, next, far, esr);
-                if next == init_tid {
-                    break;
-                }
-            }
-            UserTrap::IllegalInst { esr } | UserTrap::Unknown { esr } => {
-                handle_user_fault(kernel, next, 0, esr);
                 if next == init_tid {
                     break;
                 }
@@ -886,10 +639,9 @@ pub fn boot_el0_userspace(
     }
 
     hal.switch_address_space(k_root);
-    let final_bp: UserBootPage = read_phys_struct(init_boot_pa);
     Ok(El0RunReport {
         clean_exit,
-        boot_page: final_bp,
+        boot_page: read_phys(init_boot_pa),
         nvme_dev,
     })
 }

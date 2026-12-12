@@ -1,7 +1,7 @@
 use g_0s_abi::{CapId, CapRights, CapType, SysError};
 
 pub const MAX_CAPS: usize = 256;
-pub const CDT_NULL: u32 = 0; // 1-based slot indices; 0 means null so CapTable lives in .bss
+pub const CDT_NULL: u32 = 0;
 
 pub const fn encode_cap_id(slot: u32, gen: u32) -> CapId {
     CapId(((gen & 0x000F_FFFF) << 12) | (slot & 0x0FFF))
@@ -61,8 +61,7 @@ impl CapTable {
     }
 
     fn next_gen(prev: u32) -> u32 {
-        let g = prev.wrapping_add(1) & 0x000F_FFFF;
-        if g == 0 { 1 } else { g }
+        (prev.wrapping_add(1) & 0x000F_FFFF).max(1)
     }
 
     pub fn insert_root(
@@ -76,7 +75,7 @@ impl CapTable {
         if slot_idx >= MAX_CAPS {
             return Err(SysError::InvalidArg);
         }
-        if matches!(cap_type, CapType::Memory) && rights.violates_wx() {
+        if cap_type == CapType::Memory && rights.violates_wx() {
             return Err(SysError::InvalidRights);
         }
         if !self.slots[slot_idx].is_empty() {
@@ -89,10 +88,7 @@ impl CapTable {
             object_id,
             object_len,
             generation: gen,
-            cdt_parent: CDT_NULL,
-            cdt_first_child: CDT_NULL,
-            cdt_next_sibling: CDT_NULL,
-            cdt_prev_sibling: CDT_NULL,
+            ..CapSlot::empty()
         };
         Ok(encode_cap_id(slot_idx as u32, gen))
     }
@@ -104,19 +100,14 @@ impl CapTable {
         object_id: u64,
         object_len: u64,
     ) -> Result<CapId, SysError> {
-        let mut i = 0;
-        while i < MAX_CAPS {
-            if self.slots[i].is_empty() {
-                return self.insert_root(i, cap_type, rights, object_id, object_len);
-            }
-            i += 1;
-        }
-        Err(SysError::TableFull)
+        let i = (0..MAX_CAPS)
+            .find(|&i| self.slots[i].is_empty())
+            .ok_or(SysError::TableFull)?;
+        self.insert_root(i, cap_type, rights, object_id, object_len)
     }
 
     pub fn lookup(&self, id: CapId) -> Result<&CapSlot, SysError> {
-        let idx = decode_cap_slot(id);
-        let gen = decode_cap_gen(id);
+        let (idx, gen) = (decode_cap_slot(id), decode_cap_gen(id));
         if idx >= MAX_CAPS || gen == 0 {
             return Err(SysError::InvalidCap);
         }
@@ -127,7 +118,12 @@ impl CapTable {
         Ok(slot)
     }
 
-    pub fn lookup_typed(&self, id: CapId, expected: CapType, required: CapRights) -> Result<&CapSlot, SysError> {
+    pub fn lookup_typed(
+        &self,
+        id: CapId,
+        expected: CapType,
+        required: CapRights,
+    ) -> Result<&CapSlot, SysError> {
         let slot = self.lookup(id)?;
         if slot.cap_type != expected {
             return Err(SysError::InvalidCap);
@@ -138,7 +134,12 @@ impl CapTable {
         Ok(slot)
     }
 
-    pub fn derive(&mut self, src: CapId, dst_slot: u32, rights_mask: CapRights) -> Result<CapId, SysError> {
+    pub fn derive(
+        &mut self,
+        src: CapId,
+        dst_slot: u32,
+        rights_mask: CapRights,
+    ) -> Result<CapId, SysError> {
         let src_idx = decode_cap_slot(src);
         let src_slot = *self.lookup(src)?;
         let dst_idx = dst_slot as usize;
@@ -152,23 +153,20 @@ impl CapTable {
             return Err(SysError::InvalidRights);
         }
         let new_rights = src_slot.rights.intersect(rights_mask);
-        if matches!(src_slot.cap_type, CapType::Memory) && new_rights.violates_wx() {
+        if src_slot.cap_type == CapType::Memory && new_rights.violates_wx() {
             return Err(SysError::InvalidRights);
         }
-
         let old_first = self.slots[src_idx].cdt_first_child;
         let gen = Self::next_gen(self.slots[dst_idx].generation);
         let dst_link = (dst_idx + 1) as u32;
         self.slots[dst_idx] = CapSlot {
-            cap_type: src_slot.cap_type,
             rights: new_rights,
-            object_id: src_slot.object_id,
-            object_len: src_slot.object_len,
             generation: gen,
             cdt_parent: (src_idx + 1) as u32,
             cdt_first_child: CDT_NULL,
             cdt_next_sibling: old_first,
             cdt_prev_sibling: CDT_NULL,
+            ..src_slot
         };
         if old_first != CDT_NULL && (old_first as usize) <= MAX_CAPS {
             self.slots[(old_first - 1) as usize].cdt_prev_sibling = dst_link;
@@ -180,10 +178,11 @@ impl CapTable {
     pub fn revoke(&mut self, cap: CapId) -> Result<usize, SysError> {
         let root_idx = decode_cap_slot(cap);
         let _ = self.lookup(cap)?;
-
-        let parent = self.slots[root_idx].cdt_parent;
-        let prev = self.slots[root_idx].cdt_prev_sibling;
-        let next = self.slots[root_idx].cdt_next_sibling;
+        let (parent, prev, next) = (
+            self.slots[root_idx].cdt_parent,
+            self.slots[root_idx].cdt_prev_sibling,
+            self.slots[root_idx].cdt_next_sibling,
+        );
         if prev != CDT_NULL && (prev as usize) <= MAX_CAPS {
             self.slots[(prev - 1) as usize].cdt_next_sibling = next;
         } else if parent != CDT_NULL && (parent as usize) <= MAX_CAPS {
@@ -192,14 +191,9 @@ impl CapTable {
         if next != CDT_NULL && (next as usize) <= MAX_CAPS {
             self.slots[(next - 1) as usize].cdt_prev_sibling = prev;
         }
-
-        let mut stack = [0u16; MAX_CAPS];
-        let mut sp = 0usize;
-        stack[sp] = root_idx as u16;
-        sp += 1;
-
-        let mut revoked = 0usize;
-        let mut guard = 0usize;
+        let (mut stack, mut sp, mut revoked, mut guard) =
+            ([0u16; MAX_CAPS], 1usize, 0usize, 0usize);
+        stack[0] = root_idx as u16;
         while sp > 0 && guard < MAX_CAPS {
             sp -= 1;
             guard += 1;
@@ -207,8 +201,7 @@ impl CapTable {
             if idx >= MAX_CAPS || self.slots[idx].is_empty() {
                 continue;
             }
-            let mut child = self.slots[idx].cdt_first_child;
-            let mut child_guard = 0usize;
+            let (mut child, mut child_guard) = (self.slots[idx].cdt_first_child, 0usize);
             while child != CDT_NULL && (child as usize) <= MAX_CAPS && child_guard < MAX_CAPS {
                 let cidx = (child - 1) as usize;
                 let next_sib = self.slots[cidx].cdt_next_sibling;
@@ -228,18 +221,18 @@ impl CapTable {
     }
 
     pub fn active_count(&self) -> usize {
-        let mut n = 0;
-        let mut i = 0;
-        while i < MAX_CAPS {
-            if !self.slots[i].is_empty() {
-                n += 1;
-            }
-            i += 1;
-        }
-        n
+        self.slots.iter().filter(|s| !s.is_empty()).count()
+    }
+
+    pub fn has_ref(&self, cap_type: CapType, obj_id: u64) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.cap_type == cap_type && s.object_id == obj_id)
     }
 }
 
 impl Default for CapTable {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }

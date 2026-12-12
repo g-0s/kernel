@@ -112,10 +112,8 @@ pub trait Hal {
     fn flush_icache(&mut self) {}
 
     fn put_bytes(&mut self, bytes: &[u8]) {
-        let mut i = 0;
-        while i < bytes.len() {
-            self.put_byte(bytes[i]);
-            i += 1;
+        for &b in bytes {
+            self.put_byte(b);
         }
     }
 }

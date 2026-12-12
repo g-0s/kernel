@@ -28,48 +28,35 @@ impl FramePool {
 
     /// Initialize pool from the largest usable region in `regions` (bounded loop).
     pub fn init_from_regions(&mut self, regions: &[MemRegion]) {
-        let mut best_base = 0u64;
-        let mut best_len = 0u64;
-        let mut i = 0;
-        while i < regions.len() {
-            let r = regions[i];
+        let (mut best_base, mut best_len) = (0u64, 0u64);
+        for &r in regions {
             if r.kind == MemKind::Usable as u32 && r.len > best_len {
                 best_base = align_up(r.base, PAGE_SIZE);
                 let delta = best_base.saturating_sub(r.base);
                 best_len = r.len.saturating_sub(delta) & !(PAGE_SIZE - 1);
             }
-            i += 1;
         }
         let frames = ((best_len / PAGE_SIZE) as usize).min(MAX_MANAGED_FRAMES);
         self.base_pa = best_base;
         self.total_frames = frames;
         self.used_frames = 0;
-        let mut w = 0;
-        while w < BITMAP_WORDS {
-            self.bitmap[w] = u64::MAX;
-            w += 1;
-        }
-        let mut f = 0;
-        while f < frames {
+        self.bitmap.fill(u64::MAX);
+        for f in 0..frames {
             self.bitmap[f / 64] &= !(1u64 << (f % 64));
-            f += 1;
         }
     }
 
     pub fn alloc_frame(&mut self) -> Result<u64, SysError> {
-        let mut w = 0;
-        while w < BITMAP_WORDS {
-            let word = self.bitmap[w];
-            if word != u64::MAX {
-                let bit = (!word).trailing_zeros() as usize;
+        for (w, word) in self.bitmap.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
                 let idx = w * 64 + bit;
                 if idx < self.total_frames {
-                    self.bitmap[w] |= 1u64 << bit;
+                    *word |= 1u64 << bit;
                     self.used_frames += 1;
                     return Ok(self.base_pa + (idx as u64) * PAGE_SIZE);
                 }
             }
-            w += 1;
         }
         Err(SysError::OutOfMemory)
     }
@@ -79,22 +66,16 @@ impl FramePool {
         if count == 0 || count > self.total_frames {
             return Err(SysError::OutOfMemory);
         }
-        let mut run = 0usize;
-        let mut start = 0usize;
-        let mut idx = 0usize;
-        while idx < self.total_frames {
-            let used = (self.bitmap[idx / 64] & (1u64 << (idx % 64))) != 0;
-            if !used {
+        let (mut run, mut start) = (0usize, 0usize);
+        for idx in 0..self.total_frames {
+            if (self.bitmap[idx / 64] & (1u64 << (idx % 64))) == 0 {
                 if run == 0 {
                     start = idx;
                 }
                 run += 1;
                 if run == count {
-                    let mut k = 0;
-                    while k < count {
-                        let f = start + k;
+                    for f in start..start + count {
                         self.bitmap[f / 64] |= 1u64 << (f % 64);
-                        k += 1;
                     }
                     self.used_frames += count;
                     return Ok(self.base_pa + (start as u64) * PAGE_SIZE);
@@ -102,7 +83,6 @@ impl FramePool {
             } else {
                 run = 0;
             }
-            idx += 1;
         }
         Err(SysError::OutOfMemory)
     }

@@ -406,3 +406,11 @@ impl Hal for X86_64Hal {
         let _ = (reboot, QEMU_EXIT_PORT, PCI_RESET_PORT);
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn vm_hypervisor_available() -> bool {
+    let cr4: u64;
+    // SAFETY: Reading CR4 in ring-0 checks whether VMXE is enabled without side effects.
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)); }
+    (cr4 & (1 << 13)) != 0 || (rdmsr(0xC000_0080) & (1 << 12)) != 0
+}

@@ -60,13 +60,11 @@ impl Endpoint {
     }
 
     pub fn dequeue(&mut self) -> Option<PendingCall> {
-        let mut tries = 0;
-        while self.count > 0 && tries < MAX_EP_WAITERS {
+        for _ in 0..self.count.min(MAX_EP_WAITERS) {
             let item = self.queue[self.tail];
             self.queue[self.tail] = PendingCall::empty();
             self.tail = (self.tail + 1) % MAX_EP_WAITERS;
             self.count -= 1;
-            tries += 1;
             if item.active {
                 return Some(item);
             }
@@ -79,12 +77,10 @@ impl Endpoint {
         if self.active_caller_tid == Some(caller_tid) {
             self.active_caller_tid = None;
         }
-        let mut i = 0;
-        while i < MAX_EP_WAITERS {
-            if self.queue[i].active && self.queue[i].caller_tid == caller_tid {
-                self.queue[i].active = false;
+        for slot in &mut self.queue {
+            if slot.active && slot.caller_tid == caller_tid {
+                slot.active = false;
             }
-            i += 1;
         }
     }
 }
