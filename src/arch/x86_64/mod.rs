@@ -1,3 +1,4 @@
+pub mod iommu;
 pub mod wdt;
 
 use crate::hal::{Hal, HwCounters, TrapFrame, UserTrap};
@@ -30,10 +31,10 @@ const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const HHDM_SPAN: u64 = 1u64 << 40; // 1 TiB direct map covering 16-64+ GiB RAM + 64-bit MMIO/GOP
 
 /// Unfakeable hardware counters mutated ONLY inside x86_64 assembly trap/switch paths.
-#[no_mangle] pub static HW_EL0_ENTRIES: AtomicU64 = AtomicU64::new(0);
-#[no_mangle] pub static HW_SVC_TRAPS: AtomicU64 = AtomicU64::new(0);
-#[no_mangle] pub static HW_CR3_SWITCHES: AtomicU64 = AtomicU64::new(0);
-#[no_mangle] pub static HW_DATA_ABORTS: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(target_os = "none", no_mangle)] pub static HW_EL0_ENTRIES: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(target_os = "none", no_mangle)] pub static HW_SVC_TRAPS: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(target_os = "none", no_mangle)] pub static HW_CR3_SWITCHES: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(target_os = "none", no_mangle)] pub static HW_DATA_ABORTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_arch = "x86_64", target_os = "none"))] #[no_mangle] static mut X86_ACTIVE_TF: u64 = 0;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))] #[no_mangle] static mut X86_KERNEL_RSP: u64 = 0;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))] static HHDM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -99,7 +100,6 @@ fn outb(port: u16, val: u8) {
     // SAFETY: Privileged ring-0 port output to serial / reset hardware.
     unsafe { asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack)); }
 }
-
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn inb(port: u16) -> u8 {
     let mut val: u8;
@@ -108,16 +108,13 @@ fn inb(port: u16) -> u8 {
     val
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn rdmsr(msr: u32) -> u64 {
+#[cfg(all(target_arch = "x86_64", target_os = "none"))] fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: Privileged ring-0 MSR read (e.g. IA32_EFER before RMW).
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)); }
     ((hi as u64) << 32) | (lo as u64)
 }
-
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn wrmsr(msr: u32, val: u64) {
+#[cfg(all(target_arch = "x86_64", target_os = "none"))] fn wrmsr(msr: u32, val: u64) {
     // SAFETY: Privileged ring-0 MSR write to configure SYSCALL/SYSRET and EFER.NXE.
     unsafe { asm!("wrmsr", in("ecx") msr, in("eax") val as u32, in("edx") (val >> 32) as u32, options(nomem, nostack)); }
 }
@@ -127,9 +124,7 @@ fn calibrate_tsc_hz() -> u64 {
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
     if max_leaf >= 0x15 {
         let c = core::arch::x86_64::__cpuid(0x15);
-        if c.eax != 0 && c.ebx != 0 && c.ecx != 0 {
-            return (c.ecx as u64).saturating_mul(c.ebx as u64) / (c.eax as u64);
-        }
+        if c.eax != 0 && c.ebx != 0 && c.ecx != 0 { return (c.ecx as u64).saturating_mul(c.ebx as u64) / (c.eax as u64); }
     }
     if max_leaf >= 0x16 {
         let base_mhz = (core::arch::x86_64::__cpuid(0x16).eax & 0xFFFF) as u64;
@@ -138,15 +133,12 @@ fn calibrate_tsc_hz() -> u64 {
     2_000_000_000
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn table_mut(pa: u64) -> &'static mut [u64; 512] {
+#[cfg(all(target_arch = "x86_64", target_os = "none"))] fn table_mut(pa: u64) -> &'static mut [u64; 512] {
     let ptr = phys_to_ptr(pa) as *mut [u64; 512];
     // SAFETY: `pa` is a 4 KiB page-table frame owned by the kernel in HHDM/identity-mapped RAM.
     unsafe { &mut *ptr }
 }
-
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn zero_page(pa: u64) {
+#[cfg(all(target_arch = "x86_64", target_os = "none"))] fn zero_page(pa: u64) {
     let ptr = phys_to_ptr(pa) as *mut u8;
     // SAFETY: `pa` is a freshly allocated 4 KiB frame in kernel RAM.
     unsafe { core::ptr::write_bytes(ptr, 0, 4096); }
@@ -167,14 +159,11 @@ fn walk_alloc(table_pa: u64, idx: usize, frames: &mut FramePool) -> Result<u64, 
 fn init_hhdm_pdpts(pdpt_hi0: u64, pdpt_hi1: u64) {
     zero_page(pdpt_hi0); zero_page(pdpt_hi1);
     let sup = PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
-    let mut g = 0usize;
-    while g < 512 {
+    for g in 0usize..512 {
         table_mut(pdpt_hi0)[g] = ((g as u64) << 30) | sup;
         table_mut(pdpt_hi1)[g] = (((g as u64) + 512) << 30) | sup;
-        g += 1;
     }
-    KERNEL_PDPT_HI0.store(pdpt_hi0, Ordering::Release);
-    KERNEL_PDPT_HI1.store(pdpt_hi1, Ordering::Release);
+    KERNEL_PDPT_HI0.store(pdpt_hi0, Ordering::Release); KERNEL_PDPT_HI1.store(pdpt_hi1, Ordering::Release);
 }
 
 /// Populates 1 TiB supervisor-only HHDM (`PML4[256..258]`) and identity mappings.
@@ -190,18 +179,10 @@ fn populate_kernel_mappings(pml4: u64, frames: &mut FramePool, user_space: bool)
     let lo_flags = PTE_PRESENT | PTE_WRITABLE | if user_space { PTE_USER } else { 0 };
     table_mut(pml4)[0] = pdpt_lo | lo_flags;
     table_mut(pdpt_lo)[0] = pd0 | lo_flags;
-    let mut i = 0usize;
-    while i < 512 {
-        if !user_space || !(2..48).contains(&i) { table_mut(pd0)[i] = ((i as u64) << 21) | sup; }
-        i += 1;
-    }
-    let mut g = 1usize;
-    while g < 512 { table_mut(pdpt_lo)[g] = ((g as u64) << 30) | sup; g += 1; }
+    for i in 0usize..512 { if !user_space || !(2..48).contains(&i) { table_mut(pd0)[i] = ((i as u64) << 21) | sup; } }
+    for g in 1usize..512 { table_mut(pdpt_lo)[g] = ((g as u64) << 30) | sup; }
     let (hi0, hi1) = (KERNEL_PDPT_HI0.load(Ordering::Acquire), KERNEL_PDPT_HI1.load(Ordering::Acquire));
-    if hi1 != 0 {
-        table_mut(pml4)[1] = hi1 | PTE_PRESENT | PTE_WRITABLE;
-        table_mut(pml4)[257] = hi1 | PTE_PRESENT | PTE_WRITABLE;
-    }
+    if hi1 != 0 { table_mut(pml4)[1] = hi1 | PTE_PRESENT | PTE_WRITABLE; table_mut(pml4)[257] = hi1 | PTE_PRESENT | PTE_WRITABLE; }
     // Higher-half HHDM at 0xFFFF_8000_0000_0000 (PML4[256..258]), supervisor-only! Any Ring-3 load -> #PF!
     if hi0 != 0 { table_mut(pml4)[256] = hi0 | PTE_PRESENT | PTE_WRITABLE; }
     Ok(())
@@ -213,26 +194,18 @@ fn try_acpi_fadt_reset(rsdp_phys: u64) {
     if wdt::read_phys_unaligned::<u32>(fadt + 4) < 129 { return; }
     if (wdt::read_phys_unaligned::<u32>(fadt + 112) & (1 << 10)) == 0 { return; }
     let space = wdt::read_phys_unaligned::<u8>(fadt + 116);
-    let addr = wdt::read_phys_unaligned::<u64>(fadt + 120);
-    let val = wdt::read_phys_unaligned::<u8>(fadt + 128);
+    let (addr, val) = (wdt::read_phys_unaligned::<u64>(fadt + 120), wdt::read_phys_unaligned::<u8>(fadt + 128));
     if addr == 0 { return; }
-    if space == 1 && addr <= 0xFFFF { outb(addr as u16, val); }
-    else if space == 0 { wdt::mmio_write(addr, 1, val as u32); }
-    else { return; }
-    let mut s = 0u32;
-    while s < 65536 { core::hint::spin_loop(); s += 1; }
+    if space == 1 && addr <= 0xFFFF { outb(addr as u16, val); } else if space == 0 { wdt::mmio_write(addr, 1, val as u32); } else { return; }
+    for _ in 0..65536u32 { core::hint::spin_loop(); }
 }
 
 pub struct X86_64Hal { tsc_hz: u64, rsdp_phys: u64, pub wdt_backend: wdt::WdtBackend }
 
 impl X86_64Hal {
     pub fn new(tsc_hz: u64, rsdp_phys: u64) -> Self {
-        let hz = if tsc_hz != 0 { tsc_hz } else {
-            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-            { calibrate_tsc_hz() }
-            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-            { 2_000_000_000 }
-        };
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))] let hz = if tsc_hz != 0 { tsc_hz } else { calibrate_tsc_hz() };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] let hz = if tsc_hz != 0 { tsc_hz } else { 2_000_000_000 };
         Self { tsc_hz: hz, rsdp_phys, wdt_backend: wdt::WdtBackend::None }
     }
 }
@@ -251,14 +224,11 @@ impl Hal for X86_64Hal {
 
     fn read_cycles(&self) -> u64 {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        {
-            let (lo, hi): (u32, u32);
-            // SAFETY: Reading timestamp counter `rdtsc` is always valid in ring-0.
-            unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)); }
-            ((hi as u64) << 32) | (lo as u64)
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        { 100 }
+        { let (lo, hi): (u32, u32);
+          // SAFETY: Reading timestamp counter `rdtsc` is always valid in ring-0.
+          unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)); }
+          ((hi as u64) << 32) | (lo as u64) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] { 100 }
     }
 
     fn clock_now_ns(&self) -> u64 { ((self.read_cycles() as u128 * 1_000_000_000u128) / (self.tsc_hz.max(1) as u128)) as u64 }
@@ -275,37 +245,27 @@ impl Hal for X86_64Hal {
             let kstack_pa = frames.alloc_frame()?;
             // SAFETY: Programming ring-0 GDT/segments, TSS, IDT, SSE (CR0/CR4), EFER, SYSCALL MSRs, and CR3 during single-core init.
             unsafe {
-                let tss_ptr = core::ptr::addr_of_mut!(TSS);
+                let (tss_ptr, gdt, idt) = (core::ptr::addr_of_mut!(TSS), core::ptr::addr_of_mut!(GDT), core::ptr::addr_of_mut!(IDT));
                 let rsp0 = HHDM_BASE + kstack_pa + 4096;
-                (*tss_ptr).words[1] = rsp0 as u32;
-                (*tss_ptr).words[2] = (rsp0 >> 32) as u32;
-                (*tss_ptr).words[25] = 104u32 << 16;
+                ((*tss_ptr).words[1], (*tss_ptr).words[2], (*tss_ptr).words[25]) = (rsp0 as u32, (rsp0 >> 32) as u32, 104u32 << 16);
                 let (base, lim) = (tss_ptr as u64, 103u64);
-                let gdt = core::ptr::addr_of_mut!(GDT);
                 (*gdt)[5] = (lim & 0xFFFF) | ((base & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((base >> 24) & 0xFF) << 56);
                 (*gdt)[6] = base >> 32;
                 let gdtr = DescPtr { limit: (7 * 8 - 1) as u16, base: gdt as u64 };
-                let idt = core::ptr::addr_of_mut!(IDT);
                 let set_gate = |v: usize, a: u64| { (*idt)[v] = IdtEntry { off_lo: a as u16, sel: 0x08, ist: 0, attr: 0x8E, off_mid: (a >> 16) as u16, off_hi: (a >> 32) as u32, zero: 0 }; };
-                set_gate(6, g_0s_x86_ud_entry as *const () as u64);
-                set_gate(13, g_0s_x86_gp_entry as *const () as u64);
-                set_gate(14, g_0s_x86_pf_entry as *const () as u64);
+                set_gate(6, g_0s_x86_ud_entry as *const () as u64); set_gate(13, g_0s_x86_gp_entry as *const () as u64); set_gate(14, g_0s_x86_pf_entry as *const () as u64);
                 let idtr = DescPtr { limit: (32 * 16 - 1) as u16, base: idt as u64 };
                 asm!(
                     "cli", "lgdt [{g}]", "push 0x08", "lea rax, [rip + 2f]", "push rax", "retfq", "2:",
                     "mov ax, 0x10", "mov ds, ax", "mov es, ax", "mov ss, ax", "xor eax, eax", "mov fs, ax", "mov gs, ax",
-                    "lidt [{i}]", "ltr {t:x}",
-                    "mov rax, cr0", "and rax, -13", "or rax, 0x2", "mov cr0, rax",
+                    "lidt [{i}]", "ltr {t:x}", "mov rax, cr0", "and rax, -13", "or rax, 0x2", "mov cr0, rax",
                     "mov rax, cr4", "or rax, 0x600", "mov cr4, rax",
                     g = in(reg) &gdtr, i = in(reg) &idtr, t = in(reg) 0x28u16, out("rax") _,
                 );
-                let efer = rdmsr(0xC000_0080) | (1 << 0) | (1 << 11);
-                wrmsr(0xC000_0080, efer);
+                wrmsr(0xC000_0080, rdmsr(0xC000_0080) | (1 << 0) | (1 << 11));
                 wrmsr(0xC000_0081, (0x0013u64 << 48) | (0x0008u64 << 32));
-                wrmsr(0xC000_0082, g_0s_x86_syscall_entry as *const () as u64);
-                wrmsr(0xC000_0084, 0x700);
-                asm!("mov cr3, {}", in(reg) pml4, options(nostack));
-                HHDM_ACTIVE.store(true, Ordering::Release);
+                wrmsr(0xC000_0082, g_0s_x86_syscall_entry as *const () as u64); wrmsr(0xC000_0084, 0x700);
+                asm!("mov cr3, {}", in(reg) pml4, options(nostack)); HHDM_ACTIVE.store(true, Ordering::Release);
             }
             Ok(pml4)
         }
@@ -314,42 +274,27 @@ impl Hal for X86_64Hal {
     }
 
     fn init_user_space_root(&mut self, root_pa: u64, frames: &mut FramePool) -> Result<(), SysError> {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        { populate_kernel_mappings(root_pa, frames, true) }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        { let _ = (root_pa, frames); Ok(()) }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))] { populate_kernel_mappings(root_pa, frames, true) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] { let _ = (root_pa, frames); Ok(()) }
     }
-
     fn map_page(&mut self, _r: u64, _va: u64, pa: u64, rights: CapRights) -> Result<(), SysError> { let _ = encode_pte(pa, rights)?; Ok(()) }
-
     fn map_page_with_pool(&mut self, root_pa: u64, va: u64, pa: u64, rights: CapRights, frames: &mut FramePool) -> Result<(), SysError> {
         let pte = encode_pte(pa, rights)?;
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        {
-            let idx = split_vaddr_4level(va);
-            let l2 = walk_alloc(root_pa, idx.l3, frames)?;
-            let l1 = walk_alloc(l2, idx.l2, frames)?;
-            let l0 = walk_alloc(l1, idx.l1, frames)?;
-            table_mut(l0)[idx.l0] = pte;
-            self.flush_tlb(va);
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        let _ = (root_pa, va, frames, pte, split_vaddr_4level(va));
+        { let idx = split_vaddr_4level(va);
+          let l2 = walk_alloc(root_pa, idx.l3, frames)?; let l1 = walk_alloc(l2, idx.l2, frames)?; let l0 = walk_alloc(l1, idx.l1, frames)?;
+          table_mut(l0)[idx.l0] = pte; self.flush_tlb(va); }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] let _ = (root_pa, va, frames, pte, split_vaddr_4level(va));
         Ok(())
     }
-
     fn unmap_page(&mut self, root_pa: u64, va: u64) -> Result<(), SysError> {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-        {
-            let idx = split_vaddr_4level(va);
-            let e3 = table_mut(root_pa)[idx.l3]; if (e3 & PTE_PRESENT) == 0 { return Ok(()); }
-            let e2 = table_mut(e3 & PHYS_MASK)[idx.l2]; if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_HUGE) != 0 { return Ok(()); }
-            let e1 = table_mut(e2 & PHYS_MASK)[idx.l1]; if (e1 & PTE_PRESENT) == 0 || (e1 & PTE_HUGE) != 0 { return Ok(()); }
-            table_mut(e1 & PHYS_MASK)[idx.l0] = 0;
-            self.flush_tlb(va);
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        let _ = (root_pa, va);
+        { let idx = split_vaddr_4level(va);
+          let e3 = table_mut(root_pa)[idx.l3]; if (e3 & PTE_PRESENT) == 0 { return Ok(()); }
+          let e2 = table_mut(e3 & PHYS_MASK)[idx.l2]; if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_HUGE) != 0 { return Ok(()); }
+          let e1 = table_mut(e2 & PHYS_MASK)[idx.l1]; if (e1 & PTE_PRESENT) == 0 || (e1 & PTE_HUGE) != 0 { return Ok(()); }
+          table_mut(e1 & PHYS_MASK)[idx.l0] = 0; self.flush_tlb(va); }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] let _ = (root_pa, va);
         Ok(())
     }
 

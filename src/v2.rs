@@ -12,44 +12,10 @@ pub const MAX_MAPPINGS_PER_DOMAIN: usize = 64;
 pub const MAX_VMS: usize = 16;
 pub const MAX_WAIT_MANY: usize = 32;
 
-const EMPTY_MAP: IommuMapping = IommuMapping {
-    valid: false,
-    iova: 0,
-    pa: 0,
-    len: 0,
-    rights: CapRights::NONE,
-};
-const EMPTY_DOM: IommuDomain = IommuDomain {
-    allocated: false,
-    bdf_or_stream: 0,
-    faults: 0,
-    mappings: [EMPTY_MAP; MAX_MAPPINGS_PER_DOMAIN],
-};
-const EMPTY_VM: VmSlot = VmSlot {
-    allocated: false,
-    entries: 0,
-    kicks: 0,
-    last_exit: VmExitInfo {
-        reason: 0,
-        _pad: 0,
-        gpa: 0,
-        info0: 0,
-        info1: 0,
-    },
-};
-const EMPTY_RS: RestrictedSlot = RestrictedSlot {
-    active: false,
-    space_id: 0,
-    state_ptr: 0,
-    state: RestrictedState {
-        pc: 0,
-        sp: 0,
-        flags: 0,
-        regs: [0; 16],
-        trap_code: 0,
-        trap_addr: 0,
-    },
-};
+const EMPTY_MAP: IommuMapping = IommuMapping { valid: false, iova: 0, pa: 0, len: 0, rights: CapRights::NONE };
+const EMPTY_DOM: IommuDomain = IommuDomain { allocated: false, bdf_or_stream: 0, faults: 0, mappings: [EMPTY_MAP; MAX_MAPPINGS_PER_DOMAIN] };
+const EMPTY_VM: VmSlot = VmSlot { allocated: false, entries: 0, kicks: 0, last_exit: VmExitInfo { reason: 0, _pad: 0, gpa: 0, info0: 0, info1: 0 } };
+const EMPTY_RS: RestrictedSlot = RestrictedSlot { active: false, space_id: 0, state_ptr: 0, state: RestrictedState { pc: 0, sp: 0, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 } };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IommuMapping {

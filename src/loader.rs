@@ -352,13 +352,16 @@ fn read_ipc_from_tf(tf: &TrapFrame) -> IpcMsg {
     }
 }
 
-fn handle_syscall(kernel: &mut Kernel, hal: &mut dyn Hal, tid: usize) -> Option<u64> {
+pub(crate) fn handle_syscall(kernel: &mut Kernel, hal: &mut dyn Hal, tid: usize) -> Option<u64> {
     let tf = kernel.threads[tid].tf;
     let a = tf.regs;
     let Some(sc) = SyscallNum::from_u32(a[8] as u32) else {
         kernel.threads[tid].tf.regs[0] = (SysError::InvalidSyscall as i64) as u64;
         return None;
     };
+    if matches!(sc, SyscallNum::IommuCtrl | SyscallNum::VmEnter | SyscallNum::RestrictedEnter | SyscallNum::WaitMany) {
+        kernel.hw_v2_syscalls = kernel.hw_v2_syscalls.saturating_add(1);
+    }
     let (c0, c1) = (CapId(a[0] as u32), CapId(a[1] as u32));
     let res: Result<Option<u64>, SysError> = match sc {
         SyscallNum::Yield => {
@@ -644,4 +647,94 @@ pub fn boot_el0_userspace(
         boot_page: read_phys(init_boot_pa),
         nvme_dev,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g_0s_abi::{MemKind, MemRegion, RestrictedReason, RestrictedState, VmExitInfo, VmExitReason, WaitItem, CAP_NONE};
+
+    struct MockHal;
+    impl Hal for MockHal {
+        fn arch_id(&self) -> u32 { ARCH_AARCH64 }
+        fn put_byte(&mut self, _b: u8) {}
+        fn clock_now_ns(&self) -> u64 { 42 }
+        fn read_cycles(&self) -> u64 { 99 }
+        fn arm_watchdog(&mut self, _s: u16) -> bool { false }
+        fn kick_watchdog(&mut self) {}
+        fn map_page(&mut self, _r: u64, _va: u64, _pa: u64, _rt: CapRights) -> Result<(), SysError> { Ok(()) }
+        fn unmap_page(&mut self, _r: u64, _va: u64) -> Result<(), SysError> { Ok(()) }
+        fn flush_tlb(&mut self, _va: u64) {}
+        fn ack_irq(&mut self, _irq: u32) {}
+        fn shutdown(&mut self, _r: bool) {}
+        fn probe_kernel_read_trap(&mut self) -> bool { true }
+    }
+
+    #[test]
+    fn handle_syscall_tracks_only_v2_syscalls_and_verifies_at_four() {
+        let mut k = Kernel::new();
+        let regions = [MemRegion { base: 0x4100_0000, len: 16 << 20, kind: MemKind::Usable as u32, _pad: 0 }];
+        assert_eq!(k.init(&regions, 1), Ok(0));
+        let mut hal = MockHal;
+
+        // V1 and invalid syscalls must NOT increment hw_v2_syscalls.
+        k.threads[0].tf.regs[8] = SyscallNum::Yield as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.hw_v2_syscalls, 0);
+
+        k.threads[0].tf.regs[8] = SyscallNum::ClockNow as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.threads[0].tf.regs[0], 42);
+        assert_eq!(k.hw_v2_syscalls, 0);
+
+        k.threads[0].tf.regs[8] = 0xDEAD;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.hw_v2_syscalls, 0);
+
+        // 1. IommuCtrl (alloc domain)
+        k.threads[0].tf = TrapFrame::zero();
+        k.threads[0].tf.regs[0] = 0; // op = alloc_domain
+        k.threads[0].tf.regs[1] = 0x0100;
+        k.threads[0].tf.regs[8] = SyscallNum::IommuCtrl as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.hw_v2_syscalls, 1);
+
+        // 2. VmEnter
+        let vm_cap = k.alloc_vm(0, CapRights::CTRL).expect("vm");
+        let mut exit_info = VmExitInfo::default();
+        k.threads[0].tf = TrapFrame::zero();
+        k.threads[0].tf.regs[0] = vm_cap.0 as u64;
+        k.threads[0].tf.regs[1] = &mut exit_info as *mut _ as u64;
+        k.threads[0].tf.regs[2] = 1;
+        k.threads[0].tf.regs[8] = SyscallNum::VmEnter as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.threads[0].tf.regs[0], VmExitReason::Unknown as u64);
+        assert_eq!(k.hw_v2_syscalls, 2);
+
+        // 3. RestrictedEnter
+        let budget = k.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)).expect("budget");
+        let space_cap = k.sys_space_create(0, budget, CAP_NONE).expect("space");
+        let mut rstate = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 };
+        k.threads[0].tf = TrapFrame::zero();
+        k.threads[0].tf.regs[0] = space_cap.0 as u64;
+        k.threads[0].tf.regs[1] = &mut rstate as *mut _ as u64;
+        k.threads[0].tf.regs[8] = SyscallNum::RestrictedEnter as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.threads[0].tf.regs[0], RestrictedReason::Syscall as u64);
+        assert_eq!(k.hw_v2_syscalls, 3);
+
+        // 4. WaitMany
+        let notify = k.alloc_notify(0, CapRights::SIGNAL.union(CapRights::WAIT)).expect("notify");
+        k.sys_notify(0, notify, 0b0101, &mut hal).expect("sig");
+        let mut items = [WaitItem { cap: notify, mask: 0b0100, observed: 0 }];
+        k.threads[0].tf = TrapFrame::zero();
+        k.threads[0].tf.regs[0] = items.as_mut_ptr() as u64;
+        k.threads[0].tf.regs[1] = 1;
+        k.threads[0].tf.regs[2] = 0;
+        k.threads[0].tf.regs[8] = SyscallNum::WaitMany as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.threads[0].tf.regs[0], 1);
+        assert_eq!(items[0].observed, 0b0100);
+        assert_eq!(k.hw_v2_syscalls, 4);
+    }
 }

@@ -1,7 +1,7 @@
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", test))]
 pub mod aarch64;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 pub mod x86_64;
 
 #[cfg(target_arch = "riscv64")]

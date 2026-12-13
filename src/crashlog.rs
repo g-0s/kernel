@@ -187,6 +187,7 @@ impl CrashLogRing {
         nvme_crc32c_respawn: u64,
         nvme_serial: &[u8],
         ui_fb_crc32c: u64,
+        hw_v2_syscalls: u64,
     ) {
         let start = self.len;
         let head = if pass {
@@ -216,7 +217,9 @@ impl CrashLogRing {
         self.kv_hex(b"\",\"nvme_sector0_crc32c\":\"", nvme_crc32c);
         self.kv_hex(b"\",\"nvme_respawn_crc32c\":\"", nvme_crc32c_respawn);
         self.kv_hex(b"\",\"ui_fb_crc32c\":\"", ui_fb_crc32c);
-        self.push_bytes(b"\"}\n");
+        self.kv_dec(b"\",\"hw_v2_syscalls\":", hw_v2_syscalls);
+        self.kv_str(b",\"v2_syscalls_verified\":", if hw_v2_syscalls >= 4 { b"true" } else { b"false" });
+        self.push_bytes(b"}\n");
         self.flush_line(hal, start);
     }
 
@@ -241,5 +244,48 @@ impl CrashLogRing {
                 core::ptr::write_volatile(dst.add(i), b);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g_0s_abi::{CapRights, SysError, ARCH_AARCH64};
+
+    extern crate alloc;
+    use alloc::vec::Vec;
+
+    struct BufHal(Vec<u8>);
+    impl Hal for BufHal {
+        fn arch_id(&self) -> u32 { ARCH_AARCH64 }
+        fn put_byte(&mut self, byte: u8) { self.0.push(byte); }
+        fn clock_now_ns(&self) -> u64 { 0 }
+        fn read_cycles(&self) -> u64 { 1 }
+        fn arm_watchdog(&mut self, _s: u16) -> bool { false }
+        fn kick_watchdog(&mut self) {}
+        fn map_page(&mut self, _r: u64, _va: u64, _pa: u64, _rt: CapRights) -> Result<(), SysError> { Ok(()) }
+        fn unmap_page(&mut self, _r: u64, _va: u64) -> Result<(), SysError> { Ok(()) }
+        fn flush_tlb(&mut self, _va: u64) {}
+        fn ack_irq(&mut self, _irq: u32) {}
+        fn shutdown(&mut self, _r: bool) {}
+        fn probe_kernel_read_trap(&mut self) -> bool { true }
+    }
+
+    #[test]
+    fn summary_hw_preserves_v1_fields_and_emits_v2_telemetry() {
+        let mut ring = CrashLogRing::new(7);
+        let mut hal = BufHal(Vec::new());
+        let hw = HwCounters { el0_entries: 4, svc_traps: 100, ttbr0_or_cr3_switches: 20, data_aborts_caught: 1 };
+        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 3);
+        let s3 = core::str::from_utf8(&hal.0).expect("utf8");
+        assert!(s3.contains("\"event\":\"summary\",\"status\":\"pass\""));
+        assert!(s3.contains("\"hw_el0_entries\":4"));
+        assert!(s3.contains("\"ui_fb_crc32c\":\"0x1234\""));
+        assert!(s3.ends_with(",\"hw_v2_syscalls\":3,\"v2_syscalls_verified\":false}\n"));
+
+        hal.0.clear();
+        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 4);
+        let s4 = core::str::from_utf8(&hal.0).expect("utf8");
+        assert!(s4.ends_with(",\"hw_v2_syscalls\":4,\"v2_syscalls_verified\":true}\n"));
     }
 }

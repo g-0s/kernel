@@ -49,6 +49,7 @@ pub struct Kernel {
     pub current_tid: usize,
     pub crash_log: CrashLogRing,
     pub v2: v2::V2State,
+    pub hw_v2_syscalls: u64,
 }
 
 impl Kernel {
@@ -64,12 +65,14 @@ impl Kernel {
             current_tid: 0,
             crash_log: CrashLogRing::new(0),
             v2: v2::V2State::new(),
+            hw_v2_syscalls: 0,
         }
     }
 
     pub fn init(&mut self, regions: &[MemRegion], boot_id: u64) -> Result<usize, SysError> {
         self.frames.init_from_regions(regions);
         self.crash_log.reset(boot_id);
+        self.hw_v2_syscalls = 0;
         let root_pa = self.frames.alloc_frame()?;
         self.spaces[0].allocated = true;
         self.spaces[0].root_pa = root_pa;
@@ -441,6 +444,7 @@ pub fn boot_kernel(kernel: &mut Kernel, boot_info: &BootInfo, hal: &mut dyn Hal)
         c2,
         &ser,
         fb_crc,
+        kernel.hw_v2_syscalls,
     );
     kernel.crash_log.flush_to_phys(
         boot_info.crash_log_phys,

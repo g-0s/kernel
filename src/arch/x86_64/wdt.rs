@@ -11,34 +11,14 @@ const WDAT_SIG: [u8; 4] = *b"WDAT";
 const SP5100_WDT_MMIO: u64 = 0xFEB0_0000;
 const INTEL_TCO_BASE: u16 = 0x0460;
 
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct RsdpV2 {
-    signature: [u8; 8], checksum: u8, oem_id: [u8; 6], revision: u8,
-    rsdt_addr: u32, length: u32, xsdt_addr: u64,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct AcpiSdtHeader {
-    signature: [u8; 4], length: u32, revision: u8, checksum: u8,
-    oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32, creator_id: u32, creator_rev: u32,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct WdatHeader {
-    sdt: AcpiSdtHeader, wdt_hdr_len: u32, pci_seg: u16, pci_bus: u8, pci_dev: u8, pci_func: u8,
-    _res0: [u8; 3], timer_period_ms: u32, max_count: u32, min_count: u32,
-    flags: u8, _res1: [u8; 3], num_entries: u32,
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct WdatEntry {
-    action: u8, instruction: u8, _res: u16, addr_space: u8, bit_width: u8,
-    bit_offset: u8, access_size: u8, address: u64, value: u32, mask: u32,
-}
+#[repr(C, packed)] #[derive(Clone, Copy)]
+struct RsdpV2 { signature: [u8; 8], checksum: u8, oem_id: [u8; 6], revision: u8, rsdt_addr: u32, length: u32, xsdt_addr: u64 }
+#[repr(C, packed)] #[derive(Clone, Copy)]
+struct AcpiSdtHeader { signature: [u8; 4], length: u32, revision: u8, checksum: u8, oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32, creator_id: u32, creator_rev: u32 }
+#[repr(C, packed)] #[derive(Clone, Copy)]
+struct WdatHeader { sdt: AcpiSdtHeader, wdt_hdr_len: u32, pci_seg: u16, pci_bus: u8, pci_dev: u8, pci_func: u8, _res0: [u8; 3], timer_period_ms: u32, max_count: u32, min_count: u32, flags: u8, _res1: [u8; 3], num_entries: u32 }
+#[repr(C, packed)] #[derive(Clone, Copy)]
+struct WdatEntry { action: u8, instruction: u8, _res: u16, addr_space: u8, bit_width: u8, bit_offset: u8, access_size: u8, address: u64, value: u32, mask: u32 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WdtBackend { None, AcpiWdat, IntelItco, AmdSp5100 }
@@ -52,13 +32,11 @@ pub(crate) fn read_phys_unaligned<T: Copy>(phys: u64) -> T {
 fn io_read(port: u16, width: u8) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     // SAFETY: Privileged ring-0 I/O port read from firmware-described WDAT/iTCO register.
-    unsafe {
-        match width {
-            1 => { let v: u8; asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)); v as u32 }
-            2 => { let v: u16; asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack)); v as u32 }
-            _ => { let v: u32; asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)); v }
-        }
-    }
+    unsafe { match width {
+        1 => { let v: u8; asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)); v as u32 }
+        2 => { let v: u16; asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack)); v as u32 }
+        _ => { let v: u32; asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)); v }
+    } }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     { let _ = (port, width); 0xFFFF_FFFF }
 }
@@ -66,47 +44,37 @@ fn io_read(port: u16, width: u8) -> u32 {
 fn io_write(port: u16, width: u8, val: u32) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     // SAFETY: Privileged ring-0 I/O port write to firmware-described WDAT/iTCO register.
-    unsafe {
-        match width {
-            1 => asm!("out dx, al", in("dx") port, in("al") val as u8, options(nomem, nostack)),
-            2 => asm!("out dx, ax", in("dx") port, in("ax") val as u16, options(nomem, nostack)),
-            _ => asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack)),
-        }
-    }
+    unsafe { match width {
+        1 => asm!("out dx, al", in("dx") port, in("al") val as u8, options(nomem, nostack)),
+        2 => asm!("out dx, ax", in("dx") port, in("ax") val as u16, options(nomem, nostack)),
+        _ => asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack)),
+    } }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     let _ = (port, width, val);
 }
 
 fn mmio_read(phys: u64, width: u8) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        let ptr = super::phys_to_ptr(phys);
-        // SAFETY: Privileged ring-0 MMIO read from verified ACPI WDAT or AMD SP5100 register.
-        unsafe {
-            match width {
-                1 => core::ptr::read_volatile(ptr as *const u8) as u32,
-                2 => core::ptr::read_volatile(ptr as *const u16) as u32,
-                _ => core::ptr::read_volatile(ptr as *const u32),
-            }
-        }
-    }
+    { let ptr = super::phys_to_ptr(phys);
+      // SAFETY: Privileged ring-0 MMIO read from verified ACPI WDAT or AMD SP5100 register.
+      unsafe { match width {
+          1 => core::ptr::read_volatile(ptr as *const u8) as u32,
+          2 => core::ptr::read_volatile(ptr as *const u16) as u32,
+          _ => core::ptr::read_volatile(ptr as *const u32),
+      } } }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     { let _ = (phys, width); 0xFFFF_FFFF }
 }
 
 pub(crate) fn mmio_write(phys: u64, width: u8, val: u32) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        let ptr = super::phys_to_ptr(phys);
-        // SAFETY: Privileged ring-0 MMIO write to verified ACPI WDAT/FADT or AMD SP5100 register.
-        unsafe {
-            match width {
-                1 => core::ptr::write_volatile(ptr as *mut u8, val as u8),
-                2 => core::ptr::write_volatile(ptr as *mut u16, val as u16),
-                _ => core::ptr::write_volatile(ptr as *mut u32, val),
-            }
-        }
-    }
+    { let ptr = super::phys_to_ptr(phys);
+      // SAFETY: Privileged ring-0 MMIO write to verified ACPI WDAT/FADT or AMD SP5100 register.
+      unsafe { match width {
+          1 => core::ptr::write_volatile(ptr as *mut u8, val as u8),
+          2 => core::ptr::write_volatile(ptr as *mut u16, val as u16),
+          _ => core::ptr::write_volatile(ptr as *mut u32, val),
+      } } }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     let _ = (phys, width, val);
 }
@@ -143,21 +111,10 @@ pub fn arm_hardware_wdt(rsdp_phys: u64, timeout_s: u16) -> WdtBackend {
 }
 
 fn wdat_width(e: &WdatEntry) -> u8 {
-    match e.access_size {
-        1 => 1, 2 => 2, 3 => 4,
-        _ if e.bit_width <= 8 => 1,
-        _ if e.bit_width <= 16 => 2,
-        _ => 4,
-    }
+    match e.access_size { 1 => 1, 2 => 2, 3 => 4, _ if e.bit_width <= 8 => 1, _ if e.bit_width <= 16 => 2, _ => 4 }
 }
-
-fn wdat_read(e: &WdatEntry, width: u8) -> u32 {
-    if e.addr_space == 1 { io_read(e.address as u16, width) } else { mmio_read(e.address, width) }
-}
-
-fn wdat_write(e: &WdatEntry, width: u8, val: u32) {
-    if e.addr_space == 1 { io_write(e.address as u16, width, val); } else { mmio_write(e.address, width, val); }
-}
+fn wdat_read(e: &WdatEntry, width: u8) -> u32 { if e.addr_space == 1 { io_read(e.address as u16, width) } else { mmio_read(e.address, width) } }
+fn wdat_write(e: &WdatEntry, width: u8, val: u32) { if e.addr_space == 1 { io_write(e.address as u16, width, val); } else { mmio_write(e.address, width, val); } }
 
 fn exec_wdat_arm(wdat_phys: u64, timeout_s: u16) -> bool {
     let wdat = read_phys_unaligned::<WdatHeader>(wdat_phys);
@@ -167,28 +124,19 @@ fn exec_wdat_arm(wdat_phys: u64, timeout_s: u16) -> bool {
     let n = wdat.num_entries.min(64);
     // Execute WDAT arming sequence: SET_COUNTDOWN (0x06), SET_RUNNING_STATE (0x0A), RESET (0x01).
     let actions = [0x06u8, 0x0A, 0x01];
-    let mut armed = false;
-    let mut a = 0usize;
+    let (mut armed, mut a) = (false, 0usize);
     while a < actions.len() {
-        let target = actions[a];
-        let mut i = 0u32;
+        let (target, mut i) = (actions[a], 0u32);
         while i < n {
-            let e_addr = entries_base + (i as u64) * (core::mem::size_of::<WdatEntry>() as u64);
-            let e = read_phys_unaligned::<WdatEntry>(e_addr);
-            let valid_space = (e.addr_space == 0 && e.address != 0)
-                || (e.addr_space == 1 && e.address != 0 && e.address <= 0xFFFF);
+            let e = read_phys_unaligned::<WdatEntry>(entries_base + (i as u64) * (core::mem::size_of::<WdatEntry>() as u64));
+            let valid_space = (e.addr_space == 0 && e.address != 0) || (e.addr_space == 1 && e.address != 0 && e.address <= 0xFFFF);
             if e.action == target && valid_space {
-                let width = wdat_width(&e);
-                let op = e.instruction & 0x7F;
-                let preserve = (e.instruction & 0x80) != 0;
-                let shift = (e.bit_offset as u32).min(31);
+                let (width, op, preserve, shift) = (wdat_width(&e), e.instruction & 0x7F, (e.instruction & 0x80) != 0, (e.bit_offset as u32).min(31));
                 match op {
                     0x00 | 0x01 => { let _ = (wdat_read(&e, width) >> shift) & e.mask; }
                     0x02 | 0x03 => {
                         let raw = if op == 0x03 { ticks } else { e.value };
-                        let shifted_mask = e.mask.wrapping_shl(shift);
-                        let shifted_val = (raw & e.mask).wrapping_shl(shift);
-                        let out = if preserve { (wdat_read(&e, width) & !shifted_mask) | shifted_val } else { shifted_val };
+                        let out = if preserve { (wdat_read(&e, width) & !e.mask.wrapping_shl(shift)) | (raw & e.mask).wrapping_shl(shift) } else { (raw & e.mask).wrapping_shl(shift) };
                         wdat_write(&e, width, out);
                         armed = true;
                     }

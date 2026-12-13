@@ -1,3 +1,5 @@
+pub mod iommu;
+
 use crate::hal::{Hal, HwCounters, TrapFrame, UserTrap};
 use crate::mm::{split_vaddr_4level, FramePool};
 use g_0s_abi::{CapRights, SysError, ARCH_AARCH64};
@@ -30,13 +32,13 @@ const BLOCK_EL1_NORMAL: u64 = PTE_VALID | PTE_SH_INNER | PTE_AF | PTE_UXN;
 const BLOCK_EL1_DEVICE: u64 = PTE_VALID | PTE_ATTR_DEV | PTE_AF | PTE_PXN | PTE_UXN;
 
 /// Unfakeable hardware counters mutated ONLY inside AArch64 assembly trap/switch paths.
-#[no_mangle]
+#[cfg_attr(target_os = "none", no_mangle)]
 pub static HW_EL0_ENTRIES: AtomicU64 = AtomicU64::new(0);
-#[no_mangle]
+#[cfg_attr(target_os = "none", no_mangle)]
 pub static HW_SVC_TRAPS: AtomicU64 = AtomicU64::new(0);
-#[no_mangle]
+#[cfg_attr(target_os = "none", no_mangle)]
 pub static HW_TTBR0_SWITCHES: AtomicU64 = AtomicU64::new(0);
-#[no_mangle]
+#[cfg_attr(target_os = "none", no_mangle)]
 pub static HW_DATA_ABORTS: AtomicU64 = AtomicU64::new(0);
 
 const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
@@ -47,157 +49,37 @@ global_asm!(
     ".global g_0s_aarch64_vectors",
     "g_0s_aarch64_vectors:",
     // Current EL SP0 (0x000..0x180)
-    "b g_0s_el1_sync_trap", ".balign 0x80",
-    "b g_0s_el1_sync_trap", ".balign 0x80",
-    "b g_0s_el1_sync_trap", ".balign 0x80",
-    "b g_0s_el1_sync_trap", ".balign 0x80",
+    "b g_0s_el1_sync_trap\n.balign 0x80\nb g_0s_el1_sync_trap\n.balign 0x80\nb g_0s_el1_sync_trap\n.balign 0x80\nb g_0s_el1_sync_trap\n.balign 0x80",
     // Current EL SPx (0x200..0x380)
-    "b g_0s_el1_sync_trap", ".balign 0x80",
-    "b g_0s_el1_sync_trap", ".balign 0x80",
-    "b g_0s_el1_sync_trap", ".balign 0x80",
-    "b g_0s_el1_sync_trap", ".balign 0x80",
+    "b g_0s_el1_sync_trap\n.balign 0x80\nb g_0s_el1_sync_trap\n.balign 0x80\nb g_0s_el1_sync_trap\n.balign 0x80\nb g_0s_el1_sync_trap\n.balign 0x80",
     // Lower EL AArch64 (0x400 = Sync from EL0!)
-    "b g_0s_el0_sync_entry", ".balign 0x80",
-    "b g_0s_el0_sync_entry", ".balign 0x80",
-    "b g_0s_el0_sync_entry", ".balign 0x80",
-    "b g_0s_el0_sync_entry", ".balign 0x80",
+    "b g_0s_el0_sync_entry\n.balign 0x80\nb g_0s_el0_sync_entry\n.balign 0x80\nb g_0s_el0_sync_entry\n.balign 0x80\nb g_0s_el0_sync_entry\n.balign 0x80",
     // Lower EL AArch32 (0x600..0x780)
-    "b g_0s_el0_sync_entry", ".balign 0x80",
-    "b g_0s_el0_sync_entry", ".balign 0x80",
-    "b g_0s_el0_sync_entry", ".balign 0x80",
-    "b g_0s_el0_sync_entry", ".balign 0x80",
+    "b g_0s_el0_sync_entry\n.balign 0x80\nb g_0s_el0_sync_entry\n.balign 0x80\nb g_0s_el0_sync_entry\n.balign 0x80\nb g_0s_el0_sync_entry\n.balign 0x80",
 
-    "g_0s_el1_sync_trap:",
-    "stp x0, x1, [sp, #-16]!",
-    "mrs x0, elr_el1",
-    "add x0, x0, #4",
-    "msr elr_el1, x0",
-    "ldp x0, x1, [sp], #16",
-    "eret",
+    "g_0s_el1_sync_trap:\nstp x0, x1, [sp, #-16]!\nmrs x0, elr_el1\nadd x0, x0, #4\nmsr elr_el1, x0\nldp x0, x1, [sp], #16\neret",
 
     // extern "C" fn g_0s_enter_user(tf: *mut TrapFrame) -> u64 (returns ESR_EL1.EC)
-    ".global g_0s_enter_user",
-    "g_0s_enter_user:",
-    "stp x19, x20, [sp, #-96]!",
-    "stp x21, x22, [sp, #16]",
-    "stp x23, x24, [sp, #32]",
-    "stp x25, x26, [sp, #48]",
-    "stp x27, x28, [sp, #64]",
-    "stp x29, x30, [sp, #80]",
-    "msr tpidr_el1, x0",
+    ".global g_0s_enter_user\ng_0s_enter_user:\nstp x19, x20, [sp, #-96]!\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\nstp x25, x26, [sp, #48]\nstp x27, x28, [sp, #64]\nstp x29, x30, [sp, #80]\nmsr tpidr_el1, x0",
     // Increment unfakeable HW_EL0_ENTRIES counter right before ERET to EL0.
-    "adrp x1, HW_EL0_ENTRIES",
-    "add x1, x1, :lo12:HW_EL0_ENTRIES",
-    "ldr x2, [x1]",
-    "add x2, x2, #1",
-    "str x2, [x1]",
+    "adrp x1, HW_EL0_ENTRIES\nadd x1, x1, :lo12:HW_EL0_ENTRIES\nldr x2, [x1]\nadd x2, x2, #1\nstr x2, [x1]",
     // Load EL0 SP, ELR_EL1, SPSR_EL1 (forced to EL0t: M[3:0]=0, DAIF masked=0x3C0).
-    "ldr x1, [x0, #248]",
-    "msr sp_el0, x1",
-    "ldr x1, [x0, #256]",
-    "msr elr_el1, x1",
-    "ldr x1, [x0, #264]",
-    "bic x1, x1, #0x1F",
-    "orr x1, x1, #0x3C0",
-    "msr spsr_el1, x1",
+    "ldr x1, [x0, #248]\nmsr sp_el0, x1\nldr x1, [x0, #256]\nmsr elr_el1, x1\nldr x1, [x0, #264]\nbic x1, x1, #0x1F\norr x1, x1, #0x3C0\nmsr spsr_el1, x1",
     // Restore user x1..x30 and finally x0, then ERET to EL0.
-    "ldp x2, x3, [x0, #16]",
-    "ldp x4, x5, [x0, #32]",
-    "ldp x6, x7, [x0, #48]",
-    "ldp x8, x9, [x0, #64]",
-    "ldp x10, x11, [x0, #80]",
-    "ldp x12, x13, [x0, #96]",
-    "ldp x14, x15, [x0, #112]",
-    "ldp x16, x17, [x0, #128]",
-    "ldp x18, x19, [x0, #144]",
-    "ldp x20, x21, [x0, #160]",
-    "ldp x22, x23, [x0, #176]",
-    "ldp x24, x25, [x0, #192]",
-    "ldp x26, x27, [x0, #208]",
-    "ldp x28, x29, [x0, #224]",
-    "ldr x30, [x0, #240]",
-    "ldp x0, x1, [x0, #0]",
-    "eret",
+    "ldp x2, x3, [x0, #16]\nldp x4, x5, [x0, #32]\nldp x6, x7, [x0, #48]\nldp x8, x9, [x0, #64]\nldp x10, x11, [x0, #80]\nldp x12, x13, [x0, #96]\nldp x14, x15, [x0, #112]\nldp x16, x17, [x0, #128]",
+    "ldp x18, x19, [x0, #144]\nldp x20, x21, [x0, #160]\nldp x22, x23, [x0, #176]\nldp x24, x25, [x0, #192]\nldp x26, x27, [x0, #208]\nldp x28, x29, [x0, #224]\nldr x30, [x0, #240]\nldp x0, x1, [x0, #0]\neret",
 
-    "g_0s_el0_sync_entry:",
-    "stp x0, x1, [sp, #-16]!",
-    "mrs x0, tpidr_el1",
-    "stp x2, x3, [x0, #16]",
-    "stp x4, x5, [x0, #32]",
-    "stp x6, x7, [x0, #48]",
-    "stp x8, x9, [x0, #64]",
-    "stp x10, x11, [x0, #80]",
-    "stp x12, x13, [x0, #96]",
-    "stp x14, x15, [x0, #112]",
-    "stp x16, x17, [x0, #128]",
-    "stp x18, x19, [x0, #144]",
-    "stp x20, x21, [x0, #160]",
-    "stp x22, x23, [x0, #176]",
-    "stp x24, x25, [x0, #192]",
-    "stp x26, x27, [x0, #208]",
-    "stp x28, x29, [x0, #224]",
-    "str x30, [x0, #240]",
-    "ldp x1, x2, [sp], #16",
-    "stp x1, x2, [x0, #0]",
-    "mrs x1, sp_el0",
-    "str x1, [x0, #248]",
-    "mrs x1, elr_el1",
-    "str x1, [x0, #256]",
-    "mrs x1, spsr_el1",
-    "str x1, [x0, #264]",
-    "mrs x1, esr_el1",
-    "str x1, [x0, #272]",
-    "mrs x2, far_el1",
-    "str x2, [x0, #280]",
+    "g_0s_el0_sync_entry:\nstp x0, x1, [sp, #-16]!\nmrs x0, tpidr_el1",
+    "stp x2, x3, [x0, #16]\nstp x4, x5, [x0, #32]\nstp x6, x7, [x0, #48]\nstp x8, x9, [x0, #64]\nstp x10, x11, [x0, #80]\nstp x12, x13, [x0, #96]\nstp x14, x15, [x0, #112]\nstp x16, x17, [x0, #128]",
+    "stp x18, x19, [x0, #144]\nstp x20, x21, [x0, #160]\nstp x22, x23, [x0, #176]\nstp x24, x25, [x0, #192]\nstp x26, x27, [x0, #208]\nstp x28, x29, [x0, #224]\nstr x30, [x0, #240]",
+    "ldp x1, x2, [sp], #16\nstp x1, x2, [x0, #0]\nmrs x1, sp_el0\nstr x1, [x0, #248]\nmrs x1, elr_el1\nstr x1, [x0, #256]\nmrs x1, spsr_el1\nstr x1, [x0, #264]\nmrs x1, esr_el1\nstr x1, [x0, #272]\nmrs x2, far_el1\nstr x2, [x0, #280]",
     // Extract EC = ESR_EL1[31:26] and increment hardware-only trap counters.
-    "lsr x0, x1, #26",
-    "and x0, x0, #0x3F",
-    "cmp x0, #0x15",
-    "b.ne 1f",
-    "adrp x2, HW_SVC_TRAPS",
-    "add x2, x2, :lo12:HW_SVC_TRAPS",
-    "ldr x3, [x2]",
-    "add x3, x3, #1",
-    "str x3, [x2]",
-    "b 2f",
-    "1:",
-    "cmp x0, #0x24",
-    "b.eq 3f",
-    "cmp x0, #0x20",
-    "b.ne 2f",
-    "3:",
-    "adrp x2, HW_DATA_ABORTS",
-    "add x2, x2, :lo12:HW_DATA_ABORTS",
-    "ldr x3, [x2]",
-    "add x3, x3, #1",
-    "str x3, [x2]",
-    "2:",
-    "ldp x21, x22, [sp, #16]",
-    "ldp x23, x24, [sp, #32]",
-    "ldp x25, x26, [sp, #48]",
-    "ldp x27, x28, [sp, #64]",
-    "ldp x29, x30, [sp, #80]",
-    "ldp x19, x20, [sp], #96",
-    "ret",
+    "lsr x0, x1, #26\nand x0, x0, #0x3F\ncmp x0, #0x15\nb.ne 1f\nadrp x2, HW_SVC_TRAPS\nadd x2, x2, :lo12:HW_SVC_TRAPS\nldr x3, [x2]\nadd x3, x3, #1\nstr x3, [x2]\nb 2f",
+    "1:\ncmp x0, #0x24\nb.eq 3f\ncmp x0, #0x20\nb.ne 2f\n3:\nadrp x2, HW_DATA_ABORTS\nadd x2, x2, :lo12:HW_DATA_ABORTS\nldr x3, [x2]\nadd x3, x3, #1\nstr x3, [x2]",
+    "2:\nldp x21, x22, [sp, #16]\nldp x23, x24, [sp, #32]\nldp x25, x26, [sp, #48]\nldp x27, x28, [sp, #64]\nldp x29, x30, [sp, #80]\nldp x19, x20, [sp], #96\nret",
 
     // extern "C" fn g_0s_switch_root(new_root_pa: u64)
-    ".global g_0s_switch_root",
-    "g_0s_switch_root:",
-    "mrs x1, ttbr0_el1",
-    "cmp x0, x1",
-    "b.eq 4f",
-    "msr ttbr0_el1, x0",
-    "isb",
-    "tlbi vmalle1is",
-    "dsb ish",
-    "isb",
-    "adrp x2, HW_TTBR0_SWITCHES",
-    "add x2, x2, :lo12:HW_TTBR0_SWITCHES",
-    "ldr x3, [x2]",
-    "add x3, x3, #1",
-    "str x3, [x2]",
-    "4:",
-    "ret",
+    ".global g_0s_switch_root\ng_0s_switch_root:\nmrs x1, ttbr0_el1\ncmp x0, x1\nb.eq 4f\nmsr ttbr0_el1, x0\nisb\ntlbi vmalle1is\ndsb ish\nisb\nadrp x2, HW_TTBR0_SWITCHES\nadd x2, x2, :lo12:HW_TTBR0_SWITCHES\nldr x3, [x2]\nadd x3, x3, #1\nstr x3, [x2]\n4:\nret",
 );
 
 /// Builds an ARM64 4 KiB user page table descriptor enforcing strict W^X and Device/Normal attrs.
@@ -341,18 +223,9 @@ impl Hal for AArch64Hal {
             extern "C" {
                 static g_0s_aarch64_vectors: u8;
             }
-            let k_l0 = frames.alloc_frame()?;
-            let k_l1 = frames.alloc_frame()?;
-            let k_l2_low = frames.alloc_frame()?;
-            let hi_l0 = frames.alloc_frame()?;
-            let hi_l1_0 = frames.alloc_frame()?;
-            let hi_l1_1 = frames.alloc_frame()?;
-            zero_page(k_l0);
-            zero_page(k_l1);
-            zero_page(k_l2_low);
-            zero_page(hi_l0);
-            zero_page(hi_l1_0);
-            zero_page(hi_l1_1);
+            let (k_l0, k_l1, k_l2_low) = (frames.alloc_frame()?, frames.alloc_frame()?, frames.alloc_frame()?);
+            let (hi_l0, hi_l1_0, hi_l1_1) = (frames.alloc_frame()?, frames.alloc_frame()?, frames.alloc_frame()?);
+            for p in [k_l0, k_l1, k_l2_low, hi_l0, hi_l1_0, hi_l1_1] { zero_page(p); }
 
             // Kernel TTBR0_EL1 identity map (EL1-ONLY, UXN=1): UART 2MiB + RAM 0x4000_0000..0xBFFF_FFFF
             table_mut(k_l0)[0] = k_l1 | PTE_VALID | PTE_TABLE;
@@ -377,45 +250,19 @@ impl Hal for AArch64Hal {
                 let mut mmfr0: u64;
                 asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
                 let ips = mmfr0 & 0x7;
-                let tcr: u64 = 16
-                    | (0b01 << 8)
-                    | (0b01 << 10)
-                    | (0b11 << 12)
-                    | (16 << 16)
-                    | (0b01 << 24)
-                    | (0b01 << 26)
-                    | (0b11 << 28)
-                    | (0b10 << 30)
-                    | (ips << 32);
+                let tcr: u64 = 16 | (0b01 << 8) | (0b01 << 10) | (0b11 << 12)
+                    | (16 << 16) | (0b01 << 24) | (0b01 << 26) | (0b11 << 28) | (0b10 << 30) | (ips << 32);
                 let mair: u64 = 0xFFFF_FFFF_FFFF_00FF;
                 asm!(
-                    "msr daifset, #0xf",
-                    "msr cntp_ctl_el0, xzr",
-                    "msr cntv_ctl_el0, xzr",
-                    "dsb ish",
-                    "msr vbar_el1, {vbar}",
-                    "msr mair_el1, {mair}",
-                    "msr tcr_el1, {tcr}",
-                    "msr ttbr0_el1, {t0}",
-                    "msr ttbr1_el1, {t1}",
-                    "mrs x9, cpacr_el1",
-                    "orr x9, x9, #(3 << 20)",
-                    "msr cpacr_el1, x9",
-                    "mrs x9, sctlr_el1",
-                    "bic x9, x9, #(1 << 19)",
+                    "msr daifset, #0xf", "msr cntp_ctl_el0, xzr", "msr cntv_ctl_el0, xzr", "dsb ish",
+                    "msr vbar_el1, {vbar}", "msr mair_el1, {mair}", "msr tcr_el1, {tcr}",
+                    "msr ttbr0_el1, {t0}", "msr ttbr1_el1, {t1}",
+                    "mrs x9, cpacr_el1", "orr x9, x9, #(3 << 20)", "msr cpacr_el1, x9",
+                    "mrs x9, sctlr_el1", "bic x9, x9, #(1 << 19)",
                     "orr x9, x9, #1", "orr x9, x9, #4", "orr x9, x9, #0x1000",
-                    "msr sctlr_el1, x9",
-                    "isb",
-                    "tlbi vmalle1is",
-                    "dsb ish",
-                    "isb",
-                    vbar = in(reg) vbar,
-                    mair = in(reg) mair,
-                    tcr = in(reg) tcr,
-                    t0 = in(reg) k_l0,
-                    t1 = in(reg) hi_l0,
-                    out("x9") _,
-                    options(nostack),
+                    "msr sctlr_el1, x9", "isb", "tlbi vmalle1is", "dsb ish", "isb",
+                    vbar = in(reg) vbar, mair = in(reg) mair, tcr = in(reg) tcr,
+                    t0 = in(reg) k_l0, t1 = in(reg) hi_l0, out("x9") _, options(nostack),
                 );
             }
             Ok(k_l0)
