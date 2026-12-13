@@ -90,15 +90,17 @@ pub struct UserBootPage {
     pub report_oracle_ticks: [u64; 6],
     pub report_oracle_ns: [u64; 6],
     pub report_nvme_magic_ok: u64,
+    pub cap_guest_code_rw: u32,
+    pub cap_guest_code_rx: u32,
+    pub cap_guest_stack_rw: u32,
+    pub _pad_guest: u32,
+    pub report_linux_guest_ok: u64,
 }
+const _: () = assert!(core::mem::size_of::<UserBootPage>() == 4096);
 
 impl UserBootPage {
     pub fn zero() -> Self {
-        Self {
-            magic: USER_BOOT_MAGIC,
-            timer_freq_hz: 24_000_000,
-            ..Self::default()
-        }
+        Self { magic: USER_BOOT_MAGIC, timer_freq_hz: 24_000_000, ..Self::default() }
     }
 }
 
@@ -171,70 +173,39 @@ pub fn find_component_elf(bundle_phys: u64, bundle_len: u64, name: &[u8]) -> Opt
 }
 
 /// Loads all `PT_LOAD` segments of an ELF64 into `space_id`'s hardware 4-level page table enforcing W^X.
-pub fn load_user_elf(
-    kernel: &mut Kernel,
-    hal: &mut dyn Hal,
-    space_id: usize,
-    elf_phys: u64,
-    elf_len: usize,
-) -> Result<u64, SysError> {
+pub fn load_user_elf(kernel: &mut Kernel, hal: &mut dyn Hal, space_id: usize, elf_phys: u64, elf_len: usize) -> Result<u64, SysError> {
     if elf_len < 64 || &read_phys::<[u8; 4]>(elf_phys) != b"\x7FELF" {
         return Err(SysError::InvalidArg);
     }
     let (entry, phoff, phentsize, phnum) = (
-        r64(elf_phys, 24),
-        r64(elf_phys, 32) as usize,
-        r16(elf_phys, 54) as usize,
-        r16(elf_phys, 56) as usize,
+        r64(elf_phys, 24), r64(elf_phys, 32) as usize, r16(elf_phys, 54) as usize, r16(elf_phys, 56) as usize,
     );
     let root_pa = kernel.spaces[space_id].root_pa;
     for i in 0..phnum {
         let off = phoff + i * phentsize;
-        if off + 56 > elf_len {
-            return Err(SysError::InvalidArg);
-        }
-        if r32(elf_phys, off) != 1 {
-            continue;
-        }
+        if off + 56 > elf_len { return Err(SysError::InvalidArg); }
+        if r32(elf_phys, off) != 1 { continue; }
         let (p_flags, p_offset, p_vaddr, p_filesz, p_memsz) = (
-            r32(elf_phys, off + 4),
-            r64(elf_phys, off + 8),
-            r64(elf_phys, off + 16),
-            r64(elf_phys, off + 32),
-            r64(elf_phys, off + 40),
+            r32(elf_phys, off + 4), r64(elf_phys, off + 8), r64(elf_phys, off + 16), r64(elf_phys, off + 32), r64(elf_phys, off + 40),
         );
         if p_offset.saturating_add(p_filesz) > elf_len as u64 || p_memsz < p_filesz {
             return Err(SysError::InvalidArg);
         }
         let (is_exec, is_write) = ((p_flags & 1) != 0, (p_flags & 2) != 0);
-        if is_exec && is_write {
-            return Err(SysError::InvalidRights);
-        }
-        let extra = if is_exec {
-            CapRights::EXEC
-        } else if is_write {
-            CapRights::WRITE
-        } else {
-            CapRights::NONE
-        };
+        if is_exec && is_write { return Err(SysError::InvalidRights); }
+        let extra = if is_exec { CapRights::EXEC } else if is_write { CapRights::WRITE } else { CapRights::NONE };
         let rights = CapRights::READ.union(extra);
-        let mut va = p_vaddr & !0xFFF;
-        let seg_va_end = align_up(p_vaddr.saturating_add(p_memsz), PAGE_SIZE);
+        let (mut va, seg_va_end) = (p_vaddr & !0xFFF, align_up(p_vaddr.saturating_add(p_memsz), PAGE_SIZE));
         while va < seg_va_end {
             let frame_pa = kernel.frames.alloc_frame()?;
             zero_phys(frame_pa, PAGE_SIZE as usize);
             let copy_start = va.max(p_vaddr);
             let copy_end = (va + PAGE_SIZE).min(p_vaddr.saturating_add(p_filesz));
             if copy_end > copy_start {
-                copy_phys(
-                    frame_pa + (copy_start - va),
-                    elf_phys + p_offset + (copy_start - p_vaddr),
-                    (copy_end - copy_start) as usize,
-                );
+                copy_phys(frame_pa + (copy_start - va), elf_phys + p_offset + (copy_start - p_vaddr), (copy_end - copy_start) as usize);
             }
             hal.map_page_with_pool(root_pa, va, frame_pa, rights, &mut kernel.frames)?;
-            kernel.spaces[space_id].mapped_pages =
-                kernel.spaces[space_id].mapped_pages.saturating_add(1);
+            kernel.spaces[space_id].mapped_pages = kernel.spaces[space_id].mapped_pages.saturating_add(1);
             va += PAGE_SIZE;
         }
     }
@@ -248,87 +219,42 @@ fn alloc_zero(k: &mut Kernel, pages: usize) -> Result<u64, SysError> {
     Ok(pa)
 }
 
-fn spawn_component(
-    kernel: &mut Kernel,
-    hal: &mut dyn Hal,
-    bundle_phys: u64,
-    bundle_len: u64,
-    name: &[u8],
-    prio: u8,
-) -> Result<(usize, usize, u64), SysError> {
-    let (elf_phys, elf_len) =
-        find_component_elf(bundle_phys, bundle_len, name).ok_or(SysError::InvalidArg)?;
-    let sid = (1..MAX_SPACES)
-        .find(|&i| !kernel.spaces[i].allocated)
-        .ok_or(SysError::OutOfMemory)?;
+fn spawn_component(kernel: &mut Kernel, hal: &mut dyn Hal, bundle_phys: u64, bundle_len: u64, name: &[u8], prio: u8) -> Result<(usize, usize, u64), SysError> {
+    let (elf_phys, elf_len) = find_component_elf(bundle_phys, bundle_len, name).ok_or(SysError::InvalidArg)?;
+    let sid = (1..MAX_SPACES).find(|&i| !kernel.spaces[i].allocated).ok_or(SysError::OutOfMemory)?;
     let root_pa = kernel.frames.alloc_frame()?;
     hal.init_user_space_root(root_pa, &mut kernel.frames)?;
-    kernel.spaces[sid].allocated = true;
-    kernel.spaces[sid].root_pa = root_pa;
-    kernel.spaces[sid].mapped_pages = 0;
+    (kernel.spaces[sid].allocated, kernel.spaces[sid].root_pa, kernel.spaces[sid].mapped_pages) = (true, root_pa, 0);
 
     let entry = load_user_elf(kernel, hal, sid, elf_phys, elf_len)?;
     let rw = CapRights::READ.union(CapRights::WRITE);
     let stack_pa = alloc_zero(kernel, USER_STACK_PAGES)?;
     for p in 0..USER_STACK_PAGES {
-        hal.map_page_with_pool(
-            root_pa,
-            USER_STACK_BASE + (p as u64) * PAGE_SIZE,
-            stack_pa + (p as u64) * PAGE_SIZE,
-            rw,
-            &mut kernel.frames,
-        )?;
+        hal.map_page_with_pool(root_pa, USER_STACK_BASE + (p as u64) * PAGE_SIZE, stack_pa + (p as u64) * PAGE_SIZE, rw, &mut kernel.frames)?;
     }
     let boot_pa = alloc_zero(kernel, 1)?;
     hal.map_page_with_pool(root_pa, USER_BOOT_PAGE_VA, boot_pa, rw, &mut kernel.frames)?;
 
-    let tid = (1..MAX_THREADS)
-        .find(|&i| kernel.threads[i].state == ThreadState::Empty)
-        .ok_or(SysError::OutOfMemory)?;
+    let tid = (1..MAX_THREADS).find(|&i| kernel.threads[i].state == ThreadState::Empty).ok_or(SysError::OutOfMemory)?;
     let t = &mut kernel.threads[tid];
-    t.state = ThreadState::Ready;
-    t.space_id = sid;
-    t.entry = entry;
-    t.sp = USER_STACK_TOP;
-    t.arg = USER_BOOT_PAGE_VA;
-    t.prio = prio;
+    (t.state, t.space_id, t.entry, t.sp, t.arg, t.prio) = (ThreadState::Ready, sid, entry, USER_STACK_TOP, USER_BOOT_PAGE_VA, prio);
     t.tf = TrapFrame::zero();
-    t.tf.pc = entry;
-    t.tf.sp = USER_STACK_TOP;
-    t.tf.regs[0] = USER_BOOT_PAGE_VA;
+    (t.tf.pc, t.tf.sp, t.tf.regs[0]) = (entry, USER_STACK_TOP, USER_BOOT_PAGE_VA);
     Ok((sid, tid, boot_pa))
 }
 
-fn gcap(
-    k: &mut Kernel,
-    sid: usize,
-    ty: CapType,
-    r: CapRights,
-    id: u64,
-    len: u64,
-) -> Result<u32, SysError> {
+fn gcap(k: &mut Kernel, sid: usize, ty: CapType, r: CapRights, id: u64, len: u64) -> Result<u32, SysError> {
     Ok(k.spaces[sid].caps.alloc_root(ty, r, id, len)?.0)
 }
-
 fn gmem(k: &mut Kernel, sid: usize, pa: u64, len: u64, r: CapRights) -> Result<u32, SysError> {
     gcap(k, sid, CapType::Memory, r, pa, len)
 }
-
 fn gep(k: &mut Kernel, sid: usize, ep_idx: u64, r: CapRights) -> Result<u32, SysError> {
     gcap(k, sid, CapType::Endpoint, r, ep_idx, 0)
 }
-
-fn bp_base(
-    k: &mut Kernel,
-    sid: usize,
-    role: u64,
-    ep: u64,
-    sr: CapRights,
-    hal: &dyn Hal,
-) -> Result<UserBootPage, SysError> {
+fn bp_base(k: &mut Kernel, sid: usize, role: u64, ep: u64, sr: CapRights, hal: &dyn Hal) -> Result<UserBootPage, SysError> {
     let mut b = UserBootPage::zero();
-    b.role = role;
-    b.timer_freq_hz = hal.timer_freq_hz();
+    (b.role, b.timer_freq_hz) = (role, hal.timer_freq_hz());
     b.cap_self_space = gcap(k, sid, CapType::Space, CapRights::CTRL, sid as u64, 0)?;
     b.cap_ep_main = gep(k, sid, ep, sr)?;
     Ok(b)
@@ -446,11 +372,9 @@ pub(crate) fn handle_syscall(kernel: &mut Kernel, hal: &mut dyn Hal, tid: usize)
             hal.put_bytes(&buf[..len]);
             Ok(Some(len as u64))
         }
-        SyscallNum::IommuCtrl => kernel
-            .sys_iommu_ctrl(tid, a[0] as u32, a[1], a[2], a[3])
-            .map(Some),
+        SyscallNum::IommuCtrl => kernel.sys_iommu_ctrl(tid, a[0] as u32, a[1], a[2], a[3]).map(Some),
         SyscallNum::VmEnter => kernel.sys_vm_enter(tid, c0, a[1], a[2]).map(Some),
-        SyscallNum::RestrictedEnter => kernel.sys_restricted_enter(tid, c0, a[1]).map(Some),
+        SyscallNum::RestrictedEnter => kernel.sys_restricted_enter_hw(tid, c0, a[1], hal).map(Some),
         SyscallNum::WaitMany => kernel.sys_wait_many(tid, a[0], a[1] as u32, a[2]).map(Some),
     };
     match res {
@@ -521,11 +445,8 @@ pub fn boot_el0_userspace(
     }
     let [r_sp_budget, r_th_budget, probe_budget, dos_budget, test_mem_pa] = fr;
     let r_boot_pa = alloc_zero(kernel, 1)?;
-    let (r_code_pa, r_data_pa, r_stack_pa) = (
-        alloc_zero(kernel, 16)?,
-        alloc_zero(kernel, 16)?,
-        alloc_zero(kernel, 16)?,
-    );
+    let (guest_code_pa, guest_stack_pa) = (alloc_zero(kernel, 1)?, alloc_zero(kernel, 1)?);
+    let (r_code_pa, r_data_pa, r_stack_pa) = (alloc_zero(kernel, 16)?, alloc_zero(kernel, 16)?, alloc_zero(kernel, 16)?);
 
     let (bp, bl) = (boot_info.init_bundle_phys, boot_info.init_bundle_len);
     let (init_sid, init_tid, init_boot_pa) =
@@ -601,6 +522,10 @@ pub fn boot_el0_userspace(
     ib.cap_extra3 = gep(kernel, init_sid, test_ep, srg)?;
     ib.fb_height = gmem(kernel, init_sid, nvme_dma_pa, 16 * PAGE_SIZE, dma_r)?;
     ib.fb_width = fill_nvme_info(kernel, init_sid, &mut ib, nvme_dev, nvme_dma_pa, mmio_r)?;
+    ib.cap_guest_code_rw = gmem(kernel, init_sid, guest_code_pa, PAGE_SIZE, rw)?;
+    ib.cap_guest_code_rx = gmem(kernel, init_sid, guest_code_pa, PAGE_SIZE, rx)?;
+    ib.cap_guest_stack_rw = gmem(kernel, init_sid, guest_stack_pa, PAGE_SIZE, rw)?;
+    ib.report_linux_guest_ok = 0;
     write_phys(init_boot_pa, ib);
 
     let (mut cur_tid, mut clean_exit) = (0usize, false);
@@ -672,7 +597,8 @@ mod tests {
 
     #[test]
     fn handle_syscall_tracks_only_v2_syscalls_and_verifies_at_four() {
-        let mut k = Kernel::new();
+        extern crate alloc;
+        let mut k = alloc::boxed::Box::new(Kernel::new());
         let regions = [MemRegion { base: 0x4100_0000, len: 16 << 20, kind: MemKind::Usable as u32, _pad: 0 }];
         assert_eq!(k.init(&regions, 1), Ok(0));
         let mut hal = MockHal;
@@ -736,5 +662,87 @@ mod tests {
         assert_eq!(k.threads[0].tf.regs[0], 1);
         assert_eq!(items[0].observed, 0b0100);
         assert_eq!(k.hw_v2_syscalls, 4);
+    }
+
+    #[test]
+    fn user_boot_page_guest_fields_layout_is_4096_bytes() {
+        assert_eq!(core::mem::size_of::<UserBootPage>(), 4096);
+        let bp = UserBootPage::zero();
+        let base = &bp as *const UserBootPage as usize;
+        assert_eq!((&bp.report_nvme_magic_ok as *const u64 as usize) - base, 456);
+        assert_eq!((&bp.cap_guest_code_rw as *const u32 as usize) - base, 464);
+        assert_eq!((&bp.cap_guest_code_rx as *const u32 as usize) - base, 468);
+        assert_eq!((&bp.cap_guest_stack_rw as *const u32 as usize) - base, 472);
+        assert_eq!((&bp._pad_guest as *const u32 as usize) - base, 476);
+        assert_eq!((&bp.report_linux_guest_ok as *const u64 as usize) - base, 480);
+    }
+
+    #[test]
+    fn handle_syscall_restricted_enter_hw_dispatches_guest_traps() {
+        extern crate alloc;
+        struct HwHal {
+            switches: alloc::vec::Vec<u64>,
+            trap_idx: usize,
+        }
+        impl Hal for HwHal {
+            fn arch_id(&self) -> u32 { ARCH_AARCH64 }
+            fn put_byte(&mut self, _b: u8) {}
+            fn clock_now_ns(&self) -> u64 { 10 }
+            fn read_cycles(&self) -> u64 { 20 }
+            fn arm_watchdog(&mut self, _s: u16) -> bool { false }
+            fn kick_watchdog(&mut self) {}
+            fn map_page(&mut self, _r: u64, _va: u64, _pa: u64, _rt: CapRights) -> Result<(), SysError> { Ok(()) }
+            fn unmap_page(&mut self, _r: u64, _va: u64) -> Result<(), SysError> { Ok(()) }
+            fn flush_tlb(&mut self, _va: u64) {}
+            fn ack_irq(&mut self, _irq: u32) {}
+            fn shutdown(&mut self, _r: bool) {}
+            fn probe_kernel_read_trap(&mut self) -> bool { true }
+            fn supports_hw_el0(&self) -> bool { true }
+            fn switch_address_space(&mut self, root_pa: u64) { self.switches.push(root_pa); }
+            fn enter_user(&mut self, tf: &mut TrapFrame) -> UserTrap {
+                self.trap_idx += 1;
+                if self.trap_idx == 1 {
+                    tf.pc += 4;
+                    tf.regs[8] = 64; // SYS_write
+                    UserTrap::Svc
+                } else {
+                    UserTrap::DataAbort { far: 0x1234_5000, esr: 0x9200_0007 }
+                }
+            }
+        }
+
+        let mut k = alloc::boxed::Box::new(Kernel::new());
+        let regions = [MemRegion { base: 0x4100_0000, len: 16 << 20, kind: MemKind::Usable as u32, _pad: 0 }];
+        assert_eq!(k.init(&regions, 1), Ok(0));
+        let sup_root = k.spaces[0].root_pa;
+        let budget = k.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)).expect("budget");
+        let guest_root = k.spaces[0].caps.lookup(budget).expect("slot").object_id;
+        let space_cap = k.sys_space_create(0, budget, CAP_NONE).expect("space");
+
+        let mut rstate = RestrictedState { pc: 0x0040_0000, sp: 0x0040_1F00, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 };
+        let mut hal = HwHal { switches: alloc::vec::Vec::new(), trap_idx: 0 };
+
+        k.threads[0].tf = TrapFrame::zero();
+        k.threads[0].tf.pc = 0x0050_0100;
+        k.threads[0].tf.regs[0] = space_cap.0 as u64;
+        k.threads[0].tf.regs[1] = &mut rstate as *mut _ as u64;
+        k.threads[0].tf.regs[8] = SyscallNum::RestrictedEnter as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.threads[0].tf.regs[0], RestrictedReason::Syscall as u64);
+        assert_eq!(k.threads[0].tf.pc, 0x0050_0100);
+        assert_eq!((k.hw_v2_syscalls, k.hw_restricted_exits), (1, 1));
+        assert_eq!((rstate.pc, rstate.trap_code, rstate.trap_addr), (0x0040_0004, 64, 0));
+        assert_eq!(hal.switches.as_slice(), &[guest_root, sup_root]);
+
+        hal.switches.clear();
+        k.threads[0].tf.regs[0] = space_cap.0 as u64;
+        k.threads[0].tf.regs[1] = &mut rstate as *mut _ as u64;
+        k.threads[0].tf.regs[8] = SyscallNum::RestrictedEnter as u64;
+        assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
+        assert_eq!(k.threads[0].tf.regs[0], RestrictedReason::Exception as u64);
+        assert_eq!((k.hw_v2_syscalls, k.hw_restricted_exits), (2, 2));
+        assert_eq!((rstate.trap_code, rstate.trap_addr), (0x9200_0007, 0x1234_5000));
+        assert_eq!(k.threads[0].state, ThreadState::Running);
+        assert_eq!(hal.switches.as_slice(), &[guest_root, sup_root]);
     }
 }

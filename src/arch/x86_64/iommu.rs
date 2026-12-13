@@ -158,6 +158,174 @@ impl AmdEventRecord {
     }
 }
 
+fn le16(buf: &[u8], off: usize) -> Option<u16> {
+    let s = buf.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn le32(buf: &[u8], off: usize) -> Option<u32> {
+    let s = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn le64(buf: &[u8], off: usize) -> Option<u64> {
+    let s = buf.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// Scans an ACPI `DMAR` table for a DRHD entry (type 0) and returns its 4 KiB-aligned `register_base`.
+pub fn parse_dmar_vtd_base(dmar: &[u8]) -> Option<u64> {
+    if dmar.len() < 48 || dmar.get(0..4) != Some(b"DMAR".as_slice()) {
+        return None;
+    }
+    let total = le32(dmar, 4)? as usize;
+    if total < 48 || total > dmar.len() {
+        return None;
+    }
+    let mut off = 48usize;
+    while off < total {
+        if off.checked_add(4).is_none_or(|e| e > total) {
+            return None;
+        }
+        let etype = le16(dmar, off)?;
+        let elen = le16(dmar, off + 2)? as usize;
+        let next = off.checked_add(elen)?;
+        if elen < 4 || next > total {
+            return None;
+        }
+        if etype == 0 {
+            if elen < 16 {
+                return None;
+            }
+            let base = le64(dmar, off + 8)?;
+            if base != 0 && (base & 0xFFF) == 0 {
+                return Some(base);
+            }
+        }
+        off = next;
+    }
+    None
+}
+
+/// Scans an ACPI `IVRS` table for an IVHD block (`0x10 | 0x11 | 0x40`) and returns its 4 KiB-aligned `iommu_base`.
+pub fn parse_ivrs_amdvi_base(ivrs: &[u8]) -> Option<u64> {
+    if ivrs.len() < 48 || ivrs.get(0..4) != Some(b"IVRS".as_slice()) {
+        return None;
+    }
+    let total = le32(ivrs, 4)? as usize;
+    if total < 48 || total > ivrs.len() {
+        return None;
+    }
+    let mut off = 48usize;
+    while off < total {
+        if off.checked_add(4).is_none_or(|e| e > total) {
+            return None;
+        }
+        let btype = *ivrs.get(off)?;
+        let blen = le16(ivrs, off + 2)? as usize;
+        let next = off.checked_add(blen)?;
+        if blen < 4 || next > total {
+            return None;
+        }
+        if matches!(btype, 0x10 | 0x11 | 0x40) {
+            if blen < 16 {
+                return None;
+            }
+            let base = le64(ivrs, off + 8)?;
+            if base != 0 && (base & 0xFFF) == 0 {
+                return Some(base);
+            }
+        }
+        off = next;
+    }
+    None
+}
+
+/// Probes an Intel VT-d register frame via `VER_REG`, rejecting 0 and `0xFFFF_FFFF`.
+pub fn probe_vtd(base_pa: u64) -> Option<u32> {
+    if base_pa == 0 || (base_pa & 0xFFF) != 0 {
+        return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let ptr = super::phys_to_ptr(base_pa + VER_REG) as *const u32;
+        // SAFETY: `base_pa` is non-zero and 4 KiB-aligned; `VER_REG` is a read-only VT-d MMIO register.
+        let ver = unsafe { core::ptr::read_volatile(ptr) };
+        if ver == 0 || ver == 0xFFFF_FFFF { None } else { Some(ver) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        None
+    }
+}
+
+/// Probes an AMD-Vi register frame via `DEV_TAB_BASE` and `CTRL_REG`, rejecting all-ones.
+pub fn probe_amdvi(base_pa: u64) -> Option<u64> {
+    if base_pa == 0 || (base_pa & 0xFFF) != 0 {
+        return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let dev_ptr = super::phys_to_ptr(base_pa + DEV_TAB_BASE) as *const u64;
+        let ctrl_ptr = super::phys_to_ptr(base_pa + CTRL_REG) as *const u64;
+        // SAFETY: `base_pa` is non-zero and 4 KiB-aligned; `DEV_TAB_BASE`/`CTRL_REG` are AMD-Vi MMIO registers.
+        let (dev_tab, ctrl) = unsafe {
+            (core::ptr::read_volatile(dev_ptr), core::ptr::read_volatile(ctrl_ptr))
+        };
+        if dev_tab == u64::MAX || ctrl == u64::MAX { None } else { Some(ctrl) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        None
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn acpi_table_slice(tbl_pa: u64) -> Option<&'static [u8]> {
+    if tbl_pa < 0x1000 || tbl_pa >= (1u64 << 48) {
+        return None;
+    }
+    let len = super::wdt::read_phys_unaligned::<u32>(tbl_pa + 4) as usize;
+    if !(48..=65536).contains(&len) {
+        return None;
+    }
+    tbl_pa.checked_add(len as u64).filter(|&end| end <= (1u64 << 48))?;
+    let ptr = super::phys_to_ptr(tbl_pa) as *const u8;
+    // SAFETY: `tbl_pa` came from a verified ACPI RSDT/XSDT table entry and `len` is bounded to 48..=65536.
+    let s = unsafe { core::slice::from_raw_parts(ptr, len) };
+    (s.iter().fold(0u8, |a, &b| a.wrapping_add(b)) == 0).then_some(s)
+}
+
+/// Discovers Intel VT-d (`DMAR`) or AMD-Vi (`IVRS`) hardware from ACPI RSDP and probes its MMIO base.
+pub fn discover_iommu_hw(rsdp_phys: u64) -> &'static [u8] {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if rsdp_phys < 0x1000 || rsdp_phys >= (1u64 << 48) {
+            return b"none";
+        }
+        if let Some(pa) = super::wdt::find_acpi_table(rsdp_phys, *b"DMAR") {
+            if let Some(tbl) = acpi_table_slice(pa) {
+                if let Some(base) = parse_dmar_vtd_base(tbl) {
+                    if probe_vtd(base).is_some() { return b"vtd"; }
+                }
+            }
+        }
+        if let Some(pa) = super::wdt::find_acpi_table(rsdp_phys, *b"IVRS") {
+            if let Some(tbl) = acpi_table_slice(pa) {
+                if let Some(base) = parse_ivrs_amdvi_base(tbl) {
+                    if probe_amdvi(base).is_some() { return b"amdvi"; }
+                }
+            }
+        }
+        b"none"
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _ = rsdp_phys;
+        b"none"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +418,82 @@ mod tests {
         assert_eq!(evt.device_id, 0x0210);
         assert!(evt.is_write);
         assert_eq!(evt.fault_addr, 0xCAFE_BABE_4000);
+    }
+
+    #[test]
+    fn parse_dmar_vtd_base_valid_and_malformed() {
+        // RMRR (type 1, 24 bytes) followed by DRHD (type 0, 16 bytes) at 0xFED9_0000.
+        let mut buf = [0u8; 48 + 24 + 16];
+        let blen = buf.len() as u32;
+        buf[0..4].copy_from_slice(b"DMAR");
+        buf[4..8].copy_from_slice(&blen.to_le_bytes());
+        buf[48..50].copy_from_slice(&1u16.to_le_bytes());
+        buf[50..52].copy_from_slice(&24u16.to_le_bytes());
+        let d0 = 48 + 24;
+        buf[d0..d0 + 2].copy_from_slice(&0u16.to_le_bytes());
+        buf[d0 + 2..d0 + 4].copy_from_slice(&16u16.to_le_bytes());
+        buf[d0 + 8..d0 + 16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        assert_eq!(parse_dmar_vtd_base(&buf), Some(0xFED9_0000));
+
+        assert_eq!(parse_dmar_vtd_base(&buf[..47]), None);
+        assert_eq!(parse_dmar_vtd_base(&buf[..buf.len() - 1]), None);
+
+        let mut bad_sig = buf;
+        bad_sig[0..4].copy_from_slice(b"IVRS");
+        assert_eq!(parse_dmar_vtd_base(&bad_sig), None);
+
+        let mut mis = buf;
+        mis[d0 + 8..d0 + 16].copy_from_slice(&0xFED9_0010u64.to_le_bytes());
+        assert_eq!(parse_dmar_vtd_base(&mis), None);
+        mis[d0 + 8..d0 + 16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(parse_dmar_vtd_base(&mis), None);
+
+        let mut zero_len = buf;
+        zero_len[50..52].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(parse_dmar_vtd_base(&zero_len), None);
+
+        assert_eq!(probe_vtd(0), None);
+        assert_eq!(probe_vtd(0xFED9_0004), None);
+        assert_eq!(probe_vtd(0xFED9_0000), None);
+    }
+
+    #[test]
+    fn parse_ivrs_amdvi_base_valid_and_malformed() {
+        for btype in [0x10u8, 0x11, 0x40] {
+            // IVMD (type 0x20, 32 bytes) followed by IVHD (40 bytes) at 0xFED8_0000.
+            let mut buf = [0u8; 48 + 32 + 40];
+            let blen = buf.len() as u32;
+            buf[0..4].copy_from_slice(b"IVRS");
+            buf[4..8].copy_from_slice(&blen.to_le_bytes());
+            buf[48] = 0x20;
+            buf[50..52].copy_from_slice(&32u16.to_le_bytes());
+            let iv = 48 + 32;
+            buf[iv] = btype;
+            buf[iv + 2..iv + 4].copy_from_slice(&40u16.to_le_bytes());
+            buf[iv + 8..iv + 16].copy_from_slice(&0xFED8_0000u64.to_le_bytes());
+            assert_eq!(parse_ivrs_amdvi_base(&buf), Some(0xFED8_0000));
+
+            assert_eq!(parse_ivrs_amdvi_base(&buf[..47]), None);
+            assert_eq!(parse_ivrs_amdvi_base(&buf[..buf.len() - 1]), None);
+
+            let mut mis = buf;
+            mis[iv + 8..iv + 16].copy_from_slice(&0xFED8_0100u64.to_le_bytes());
+            assert_eq!(parse_ivrs_amdvi_base(&mis), None);
+
+            let mut zero_len = buf;
+            zero_len[50..52].copy_from_slice(&0u16.to_le_bytes());
+            assert_eq!(parse_ivrs_amdvi_base(&zero_len), None);
+        }
+
+        let mut bad_sig = [0u8; 48 + 40];
+        let slen = bad_sig.len() as u32;
+        bad_sig[0..4].copy_from_slice(b"DMAR");
+        bad_sig[4..8].copy_from_slice(&slen.to_le_bytes());
+        assert_eq!(parse_ivrs_amdvi_base(&bad_sig), None);
+
+        assert_eq!(probe_amdvi(0), None);
+        assert_eq!(probe_amdvi(0xFED8_0008), None);
+        assert_eq!(probe_amdvi(0xFED8_0000), None);
+        assert_eq!(discover_iommu_hw(0), b"none");
     }
 }

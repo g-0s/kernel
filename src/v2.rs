@@ -1,10 +1,11 @@
+use crate::hal::{Hal, TrapFrame, UserTrap};
 use crate::mm::{is_page_aligned, USER_VA_LIMIT};
 use crate::task::MAX_THREADS;
 use crate::Kernel;
 use core::mem::{align_of, size_of};
 use g_0s_abi::{
-    CapId, CapRights, CapType, IommuMapReq, RestrictedState, SysError, VmExitInfo, VmExitReason,
-    WaitItem,
+    CapId, CapRights, CapType, IommuMapReq, RestrictedReason, RestrictedState, SysError,
+    VmExitInfo, VmExitReason, WaitItem,
 };
 
 pub const MAX_IOMMU_DOMAINS: usize = 32;
@@ -15,7 +16,7 @@ pub const MAX_WAIT_MANY: usize = 32;
 const EMPTY_MAP: IommuMapping = IommuMapping { valid: false, iova: 0, pa: 0, len: 0, rights: CapRights::NONE };
 const EMPTY_DOM: IommuDomain = IommuDomain { allocated: false, bdf_or_stream: 0, faults: 0, mappings: [EMPTY_MAP; MAX_MAPPINGS_PER_DOMAIN] };
 const EMPTY_VM: VmSlot = VmSlot { allocated: false, entries: 0, kicks: 0, last_exit: VmExitInfo { reason: 0, _pad: 0, gpa: 0, info0: 0, info1: 0 } };
-const EMPTY_RS: RestrictedSlot = RestrictedSlot { active: false, space_id: 0, state_ptr: 0, state: RestrictedState { pc: 0, sp: 0, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 } };
+const EMPTY_RS: RestrictedSlot = RestrictedSlot { active: false, space_id: 0, state_ptr: 0, state: RestrictedState { pc: 0, sp: 0, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 }, sup_space_id: 0, sup_tf: TrapFrame::zero() };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IommuMapping {
@@ -200,6 +201,8 @@ pub struct RestrictedSlot {
     pub space_id: usize,
     pub state_ptr: u64,
     pub state: RestrictedState,
+    pub sup_space_id: usize,
+    pub sup_tf: TrapFrame,
 }
 
 impl RestrictedSlot {
@@ -276,140 +279,111 @@ impl Kernel {
     pub fn sys_iommu_map(&mut self, tid: usize, req: &IommuMapReq) -> Result<(), SysError> {
         let sid = self.thread_space(tid)?;
         let dom_id = self.iommu_dom(sid, req.domain_cap, CapRights::CTRL)?;
-        let mem = self.cap_slot(
-            sid,
-            req.mem_cap,
-            CapType::Memory,
-            req.rights.union(CapRights::DMA),
-        )?;
-        if req.len > mem.object_len {
-            return Err(SysError::InvalidArg);
-        }
-        self.v2
-            .iommu
-            .map(dom_id, req.iova, mem.object_id, req.len, req.rights)
+        let mem = self.cap_slot(sid, req.mem_cap, CapType::Memory, req.rights.union(CapRights::DMA))?;
+        if req.len > mem.object_len { return Err(SysError::InvalidArg); }
+        self.v2.iommu.map(dom_id, req.iova, mem.object_id, req.len, req.rights)
     }
 
-    pub fn sys_iommu_check_dma(
-        &mut self,
-        tid: usize,
-        domain_cap: CapId,
-        iova: u64,
-        len: u64,
-        is_write: bool,
-    ) -> Result<u64, SysError> {
+    pub fn sys_iommu_check_dma(&mut self, tid: usize, domain_cap: CapId, iova: u64, len: u64, is_write: bool) -> Result<u64, SysError> {
         let sid = self.thread_space(tid)?;
         let dom_id = self.iommu_dom(sid, domain_cap, CapRights::DMA)?;
         self.v2.iommu.check_dma(dom_id, iova, len, is_write)
     }
 
-    pub fn sys_iommu_ctrl(
-        &mut self,
-        tid: usize,
-        op: u32,
-        a0: u64,
-        a1: u64,
-        a2: u64,
-    ) -> Result<u64, SysError> {
+    pub fn sys_iommu_ctrl(&mut self, tid: usize, op: u32, a0: u64, a1: u64, a2: u64) -> Result<u64, SysError> {
         let sid = self.thread_space(tid)?;
         let cap = CapId(a0 as u32);
         match op {
             0 => {
                 let d = self.v2.iommu.alloc_domain(a0 as u32)?;
                 let r = CapRights::CTRL.union(CapRights::DMA);
-                self.spaces[sid]
-                    .caps
-                    .alloc_root(CapType::Iommu, r, d as u64, 0)
-                    .map(|c| c.0 as u64)
-                    .inspect_err(|_| self.v2.iommu.revoke_domain(d))
+                self.spaces[sid].caps.alloc_root(CapType::Iommu, r, d as u64, 0)
+                    .map(|c| c.0 as u64).inspect_err(|_| self.v2.iommu.revoke_domain(d))
             }
             1 => self.sys_iommu_map(tid, &read_user_struct(a0)?).map(|()| 0),
-            2 => {
-                let d = self.iommu_dom(sid, cap, CapRights::CTRL)?;
-                self.v2.iommu.unmap(d, a1).map(|()| 0)
-            }
-            3 => {
-                let d = self.iommu_dom(sid, cap, CapRights::CTRL)?;
-                Ok(self.v2.iommu.dom_mut(d)?.faults)
-            }
+            2 => { let d = self.iommu_dom(sid, cap, CapRights::CTRL)?; self.v2.iommu.unmap(d, a1).map(|()| 0) }
+            3 => { let d = self.iommu_dom(sid, cap, CapRights::CTRL)?; Ok(self.v2.iommu.dom_mut(d)?.faults) }
             4 => self.sys_iommu_check_dma(tid, cap, a1, a2 & !(1u64 << 63), (a2 >> 63) != 0),
             _ => Err(SysError::InvalidArg),
         }
     }
 
-    pub fn sys_vm_enter(
-        &mut self,
-        tid: usize,
-        vm_cap: CapId,
-        exit_info_user_ptr: u64,
-        kick_flags: u64,
-    ) -> Result<u64, SysError> {
+    pub fn sys_vm_enter(&mut self, tid: usize, vm_cap: CapId, exit_info_user_ptr: u64, kick_flags: u64) -> Result<u64, SysError> {
         let sid = self.thread_space(tid)?;
         let vm_id = self.cap_slot(sid, vm_cap, CapType::Vm, CapRights::CTRL)?.object_id as usize;
-        if vm_id >= MAX_VMS || !self.v2.vms.vms[vm_id].allocated {
-            return Err(SysError::InvalidCap);
-        }
+        if vm_id >= MAX_VMS || !self.v2.vms.vms[vm_id].allocated { return Err(SysError::InvalidCap); }
         check_user_ptr::<VmExitInfo>(exit_info_user_ptr, 1)?;
         let vm = &mut self.v2.vms.vms[vm_id];
         vm.entries = vm.entries.saturating_add(1);
         vm.kicks = vm.kicks.saturating_add((kick_flags != 0) as u64);
-        let reason = if crate::arch::vm_hypervisor_available() {
-            VmExitReason::Hlt
-        } else {
-            VmExitReason::Unknown
-        } as u32;
-        let exit = VmExitInfo {
-            reason,
-            info0: kick_flags,
-            ..EMPTY_VM.last_exit
-        };
+        let reason = if crate::arch::vm_hypervisor_available() { VmExitReason::Hlt } else { VmExitReason::Unknown } as u32;
+        let exit = VmExitInfo { reason, info0: kick_flags, ..EMPTY_VM.last_exit };
         vm.last_exit = exit;
         write_user_struct(exit_info_user_ptr, exit)?;
         Ok(reason as u64)
     }
 
-    pub fn sys_restricted_enter(
-        &mut self,
-        tid: usize,
-        space_cap: CapId,
-        state_user_ptr: u64,
-    ) -> Result<u64, SysError> {
+    fn prep_restricted(&self, tid: usize, space_cap: CapId, ptr: u64) -> Result<(usize, usize, u64, RestrictedState), SysError> {
         let sid = self.thread_space(tid)?;
-        let (target_sid, _) = self.space_root(sid, space_cap)?;
-        let mut st: RestrictedState = read_user_struct(state_user_ptr)?;
+        let (target_sid, target_root_pa) = self.space_root(sid, space_cap)?;
+        let st: RestrictedState = read_user_struct(ptr)?;
         if st.pc == 0 || st.pc >= USER_VA_LIMIT || st.sp == 0 || st.sp >= USER_VA_LIMIT {
             return Err(SysError::InvalidArg);
         }
+        Ok((sid, target_sid, target_root_pa, st))
+    }
+
+    pub fn sys_restricted_enter(&mut self, tid: usize, space_cap: CapId, state_user_ptr: u64) -> Result<u64, SysError> {
+        let (sid, target_sid, _, mut st) = self.prep_restricted(tid, space_cap, state_user_ptr)?;
         let reason = crate::arch::restricted_enter(&mut st);
         self.v2.restricted[tid] = RestrictedSlot {
-            active: true,
-            space_id: target_sid,
-            state_ptr: state_user_ptr,
-            state: st,
+            active: true, space_id: target_sid, state_ptr: state_user_ptr, state: st,
+            sup_space_id: sid, sup_tf: self.threads[tid].tf,
         };
         write_user_struct(state_user_ptr, st)?;
         Ok(reason as u64)
     }
 
-    pub fn sys_wait_many(
-        &mut self,
-        tid: usize,
-        items_ptr: u64,
-        count: u32,
-        _timeout_ns: u64,
-    ) -> Result<u64, SysError> {
+    pub fn sys_restricted_enter_hw(&mut self, tid: usize, space_cap: CapId, state_user_ptr: u64, hal: &mut dyn Hal) -> Result<u64, SysError> {
+        let (sid, target_sid, target_root_pa, mut st) = self.prep_restricted(tid, space_cap, state_user_ptr)?;
+        let (sup_tf, sup_root_pa) = (self.threads[tid].tf, self.spaces[sid].root_pa);
+        self.v2.restricted[tid] = RestrictedSlot {
+            active: true, space_id: target_sid, state_ptr: state_user_ptr, state: st,
+            sup_space_id: sid, sup_tf,
+        };
+        let reason = if hal.supports_hw_el0() {
+            let mut gtf = TrapFrame::zero();
+            (gtf.pc, gtf.sp, gtf.pstate) = (st.pc, st.sp, st.flags);
+            gtf.regs[..16].copy_from_slice(&st.regs);
+            hal.switch_address_space(target_root_pa);
+            let trap = hal.enter_user(&mut gtf);
+            hal.switch_address_space(sup_root_pa);
+            self.hw_restricted_exits = self.hw_restricted_exits.saturating_add(1);
+            (st.pc, st.sp, st.flags) = (gtf.pc, gtf.sp, gtf.pstate);
+            st.regs.copy_from_slice(&gtf.regs[..16]);
+            let (r, code, addr) = match trap {
+                UserTrap::Svc => (RestrictedReason::Syscall, gtf.regs[8], 0),
+                UserTrap::DataAbort { far, esr } | UserTrap::InstAbort { far, esr } => (RestrictedReason::Exception, esr, far),
+                UserTrap::IllegalInst { esr } | UserTrap::Unknown { esr } => (RestrictedReason::Exception, esr, 0),
+            };
+            (st.trap_code, st.trap_addr) = (code, addr);
+            r
+        } else {
+            crate::arch::restricted_enter(&mut st)
+        };
+        self.v2.restricted[tid].state = st;
+        self.threads[tid].tf = sup_tf;
+        write_user_struct(state_user_ptr, st)?;
+        Ok(reason as u64)
+    }
+
+    pub fn sys_wait_many(&mut self, tid: usize, items_ptr: u64, count: u32, _timeout_ns: u64) -> Result<u64, SysError> {
         let sid = self.thread_space(tid)?;
         let n = count as usize;
-        if n == 0 || n > MAX_WAIT_MANY {
-            return Err(SysError::InvalidArg);
-        }
+        if n == 0 || n > MAX_WAIT_MANY { return Err(SysError::InvalidArg); }
         check_user_ptr::<WaitItem>(items_ptr, n)?;
         let stride = size_of::<WaitItem>() as u64;
-        let mut items = [WaitItem {
-            cap: CapId(0),
-            mask: 0,
-            observed: 0,
-        }; MAX_WAIT_MANY];
+        let mut items = [WaitItem { cap: CapId(0), mask: 0, observed: 0 }; MAX_WAIT_MANY];
         let mut nidxs = [0usize; MAX_WAIT_MANY];
         for i in 0..n {
             items[i] = read_user_struct(items_ptr + (i as u64) * stride)?;
@@ -420,10 +394,7 @@ impl Kernel {
             let obj = &mut self.notifies[nidxs[j]];
             let matched = obj.bits & (items[j].mask as u64);
             items[j].observed = matched;
-            if matched != 0 {
-                obj.bits &= !matched;
-                ready += 1;
-            }
+            if matched != 0 { obj.bits &= !matched; ready += 1; }
             write_user_struct(items_ptr + (j as u64) * stride, items[j])?;
         }
         Ok(ready)
@@ -432,6 +403,9 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use super::*;
     use crate::hal::Hal;
     use crate::mm::PAGE_SIZE;
@@ -453,8 +427,8 @@ mod tests {
         fn probe_kernel_read_trap(&mut self) -> bool { true }
     }
 
-    fn setup_kernel() -> Kernel {
-        let mut k = Kernel::new();
+    fn setup_kernel() -> Box<Kernel> {
+        let mut k = Box::new(Kernel::new());
         let r = [MemRegion { base: 0x4100_0000, len: 16 << 20, kind: MemKind::Usable as u32, _pad: 0 }];
         assert_eq!(k.init(&r, 1), Ok(0));
         k
@@ -564,5 +538,110 @@ mod tests {
         assert_eq!(k.sys_wait_many(0, items.as_mut_ptr() as u64, 2, 0), Ok(2));
         assert_eq!((items[0].observed, items[1].observed), (0b0010, 0b0100));
         assert_eq!(k.sys_wait_many(0, items.as_mut_ptr() as u64, 2, 0), Ok(0));
+    }
+
+    #[test]
+    fn restricted_enter_hw_trap_loop_svc_and_data_abort_preserves_supervisor() {
+        use crate::task::ThreadState;
+
+        struct HwEl0MockHal {
+            switches: Vec<u64>,
+            step: usize,
+        }
+        impl Hal for HwEl0MockHal {
+            fn arch_id(&self) -> u32 { ARCH_AARCH64 }
+            fn put_byte(&mut self, _b: u8) {}
+            fn clock_now_ns(&self) -> u64 { 0 }
+            fn read_cycles(&self) -> u64 { 1 }
+            fn arm_watchdog(&mut self, _s: u16) -> bool { false }
+            fn kick_watchdog(&mut self) {}
+            fn map_page(&mut self, _r: u64, _va: u64, _pa: u64, _rt: CapRights) -> Result<(), SysError> { Ok(()) }
+            fn unmap_page(&mut self, _r: u64, _va: u64) -> Result<(), SysError> { Ok(()) }
+            fn flush_tlb(&mut self, _va: u64) {}
+            fn ack_irq(&mut self, _irq: u32) {}
+            fn shutdown(&mut self, _r: bool) {}
+            fn probe_kernel_read_trap(&mut self) -> bool { true }
+            fn supports_hw_el0(&self) -> bool { true }
+            fn switch_address_space(&mut self, root_pa: u64) { self.switches.push(root_pa); }
+            fn enter_user(&mut self, tf: &mut TrapFrame) -> UserTrap {
+                self.step += 1;
+                match self.step {
+                    1 => {
+                        // Guest executes Linux SYS_write(fd=1, buf=0x5000, len=5) -> x8 = 64
+                        tf.pc += 4;
+                        tf.regs[0] = 1;
+                        tf.regs[1] = 0x5000;
+                        tf.regs[2] = 5;
+                        tf.regs[8] = 64;
+                        UserTrap::Svc
+                    }
+                    2 => {
+                        // Guest executes Linux SYS_exit_group(status=0) -> x8 = 94
+                        tf.pc += 4;
+                        tf.regs[0] = 0;
+                        tf.regs[8] = 94;
+                        UserTrap::Svc
+                    }
+                    3 => {
+                        // Guest faults on unmapped address
+                        UserTrap::DataAbort { far: 0xDEAD_BEEF_0000, esr: 0x9200_0004 }
+                    }
+                    _ => UserTrap::IllegalInst { esr: 0x0200_0000 },
+                }
+            }
+        }
+
+        let mut k = setup_kernel();
+        let sup_root = k.spaces[0].root_pa;
+        let budget = k.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)).expect("b");
+        let guest_root = k.spaces[0].caps.lookup(budget).expect("slot").object_id;
+        let sp = k.sys_space_create(0, budget, CAP_NONE).expect("space");
+
+        let mut sup_tf = TrapFrame::zero();
+        sup_tf.pc = 0x0040_9999;
+        sup_tf.sp = 0x00A0_8888;
+        sup_tf.regs[19] = 0xCAFE_BABE;
+        k.threads[0].tf = sup_tf;
+
+        let mut st = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 };
+        let ptr = &mut st as *mut _ as u64;
+        let mut hal = HwEl0MockHal { switches: Vec::new(), step: 0 };
+
+        // 1. Guest SVC SYS_write
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut hal), Ok(RestrictedReason::Syscall as u64));
+        assert_eq!(k.hw_restricted_exits, 1);
+        assert_eq!((st.pc, st.trap_code, st.trap_addr, st.regs[0], st.regs[1], st.regs[2]), (0x0040_1004, 64, 0, 1, 0x5000, 5));
+        assert_eq!(hal.switches.as_slice(), &[guest_root, sup_root]);
+        assert_eq!(k.threads[0].state, ThreadState::Running);
+        assert_eq!((k.threads[0].tf.pc, k.threads[0].tf.sp, k.threads[0].tf.regs[19]), (0x0040_9999, 0x00A0_8888, 0xCAFE_BABE));
+        assert_eq!(k.v2.restricted[0].sup_space_id, 0);
+        assert_eq!(k.v2.restricted[0].sup_tf.pc, 0x0040_9999);
+
+        // 2. Guest SVC SYS_exit_group
+        st.regs[0] = 5; // supervisor returns write count to guest
+        hal.switches.clear();
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut hal), Ok(RestrictedReason::Syscall as u64));
+        assert_eq!(k.hw_restricted_exits, 2);
+        assert_eq!((st.pc, st.trap_code, st.trap_addr, st.regs[0]), (0x0040_1008, 94, 0, 0));
+        assert_eq!(hal.switches.as_slice(), &[guest_root, sup_root]);
+
+        // 3. Guest DataAbort -> Exception with trap_addr == far; supervisor NOT killed/faulted
+        hal.switches.clear();
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut hal), Ok(RestrictedReason::Exception as u64));
+        assert_eq!(k.hw_restricted_exits, 3);
+        assert_eq!((st.trap_code, st.trap_addr), (0x9200_0004, 0xDEAD_BEEF_0000));
+        assert_eq!(hal.switches.as_slice(), &[guest_root, sup_root]);
+        assert_eq!(k.threads[0].state, ThreadState::Running);
+        assert_eq!(k.threads[0].fault.pc, 0);
+
+        // 4. Guest IllegalInst -> Exception with trap_addr == 0
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut hal), Ok(RestrictedReason::Exception as u64));
+        assert_eq!(k.hw_restricted_exits, 4);
+        assert_eq!((st.trap_code, st.trap_addr), (0x0200_0000, 0));
+
+        // 5. Fallback path (!supports_hw_el0) must NOT increment hw_restricted_exits
+        let mut mock_hal = TestHal;
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut mock_hal), Ok(RestrictedReason::Syscall as u64));
+        assert_eq!(k.hw_restricted_exits, 4);
     }
 }

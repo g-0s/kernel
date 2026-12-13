@@ -173,21 +173,11 @@ impl CrashLogRing {
 
     #[allow(clippy::too_many_arguments)]
     pub fn emit_summary_hw(
-        &mut self,
-        hal: &mut dyn Hal,
-        pass: bool,
-        boot_to_ui_us: u64,
-        ipc_rt_ticks: u64,
-        ipc_rt_ns: u64,
-        timer_freq_hz: u64,
-        img_bytes: u64,
-        hw: HwCounters,
-        nvme_bar_phys: u64,
-        nvme_crc32c: u64,
-        nvme_crc32c_respawn: u64,
-        nvme_serial: &[u8],
-        ui_fb_crc32c: u64,
-        hw_v2_syscalls: u64,
+        &mut self, hal: &mut dyn Hal, pass: bool, boot_to_ui_us: u64, ipc_rt_ticks: u64,
+        ipc_rt_ns: u64, timer_freq_hz: u64, img_bytes: u64, hw: HwCounters, nvme_bar_phys: u64,
+        nvme_crc32c: u64, nvme_crc32c_respawn: u64, nvme_serial: &[u8], ui_fb_crc32c: u64,
+        hw_v2_syscalls: u64, hw_restricted_exits: u64, linux_el0_guest_verified: bool,
+        iommu_hw: &[u8],
     ) {
         let start = self.len;
         let head = if pass {
@@ -206,20 +196,18 @@ impl CrashLogRing {
         self.kv_dec(b",\"hw_data_aborts_caught\":", hw.data_aborts_caught);
         self.kv_hex(b",\"nvme_bar0_phys\":\"", nvme_bar_phys);
         let mut s_len = 0;
-        while s_len < nvme_serial.len() && nvme_serial[s_len] >= 0x20 && nvme_serial[s_len] <= 0x7E
-        {
-            s_len += 1;
-        }
-        while s_len > 0 && nvme_serial[s_len - 1] == b' ' {
-            s_len -= 1;
-        }
+        while s_len < nvme_serial.len() && nvme_serial[s_len] >= 0x20 && nvme_serial[s_len] <= 0x7E { s_len += 1; }
+        while s_len > 0 && nvme_serial[s_len - 1] == b' ' { s_len -= 1; }
         self.kv_str(b"\",\"nvme_serial\":\"", &nvme_serial[..s_len]);
         self.kv_hex(b"\",\"nvme_sector0_crc32c\":\"", nvme_crc32c);
         self.kv_hex(b"\",\"nvme_respawn_crc32c\":\"", nvme_crc32c_respawn);
         self.kv_hex(b"\",\"ui_fb_crc32c\":\"", ui_fb_crc32c);
         self.kv_dec(b"\",\"hw_v2_syscalls\":", hw_v2_syscalls);
         self.kv_str(b",\"v2_syscalls_verified\":", if hw_v2_syscalls >= 4 { b"true" } else { b"false" });
-        self.push_bytes(b"}\n");
+        self.kv_dec(b",\"hw_restricted_exits\":", hw_restricted_exits);
+        self.kv_str(b",\"linux_el0_guest_verified\":", if linux_el0_guest_verified { b"true" } else { b"false" });
+        self.kv_str(b",\"iommu_hw\":\"", iommu_hw);
+        self.push_bytes(b"\"}\n");
         self.flush_line(hal, start);
     }
 
@@ -276,16 +264,21 @@ mod tests {
         let mut ring = CrashLogRing::new(7);
         let mut hal = BufHal(Vec::new());
         let hw = HwCounters { el0_entries: 4, svc_traps: 100, ttbr0_or_cr3_switches: 20, data_aborts_caught: 1 };
-        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 3);
+        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 3, 0, false, b"none");
         let s3 = core::str::from_utf8(&hal.0).expect("utf8");
         assert!(s3.contains("\"event\":\"summary\",\"status\":\"pass\""));
         assert!(s3.contains("\"hw_el0_entries\":4"));
         assert!(s3.contains("\"ui_fb_crc32c\":\"0x1234\""));
-        assert!(s3.ends_with(",\"hw_v2_syscalls\":3,\"v2_syscalls_verified\":false}\n"));
+        assert!(s3.ends_with(",\"hw_v2_syscalls\":3,\"v2_syscalls_verified\":false,\"hw_restricted_exits\":0,\"linux_el0_guest_verified\":false,\"iommu_hw\":\"none\"}\n"));
 
         hal.0.clear();
-        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 4);
+        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 4, 2, true, b"smmuv3");
         let s4 = core::str::from_utf8(&hal.0).expect("utf8");
-        assert!(s4.ends_with(",\"hw_v2_syscalls\":4,\"v2_syscalls_verified\":true}\n"));
+        assert!(s4.ends_with(",\"hw_v2_syscalls\":4,\"v2_syscalls_verified\":true,\"hw_restricted_exits\":2,\"linux_el0_guest_verified\":true,\"iommu_hw\":\"smmuv3\"}\n"));
+
+        hal.0.clear();
+        ring.emit_summary_hw(&mut hal, true, 12000, 10, 416, 24_000_000, 65536, hw, 0x1000_0000, 0xABCD, 0xABCD, b"G0SNVME", 0x1234, 6, 3, true, b"vtd");
+        let sv = core::str::from_utf8(&hal.0).expect("utf8");
+        assert!(sv.ends_with(",\"hw_v2_syscalls\":6,\"v2_syscalls_verified\":true,\"hw_restricted_exits\":3,\"linux_el0_guest_verified\":true,\"iommu_hw\":\"vtd\"}\n"));
     }
 }

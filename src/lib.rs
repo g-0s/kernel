@@ -50,6 +50,7 @@ pub struct Kernel {
     pub crash_log: CrashLogRing,
     pub v2: v2::V2State,
     pub hw_v2_syscalls: u64,
+    pub hw_restricted_exits: u64,
 }
 
 impl Kernel {
@@ -66,13 +67,14 @@ impl Kernel {
             crash_log: CrashLogRing::new(0),
             v2: v2::V2State::new(),
             hw_v2_syscalls: 0,
+            hw_restricted_exits: 0,
         }
     }
 
     pub fn init(&mut self, regions: &[MemRegion], boot_id: u64) -> Result<usize, SysError> {
         self.frames.init_from_regions(regions);
         self.crash_log.reset(boot_id);
-        self.hw_v2_syscalls = 0;
+        (self.hw_v2_syscalls, self.hw_restricted_exits) = (0, 0);
         let root_pa = self.frames.alloc_frame()?;
         self.spaces[0].allocated = true;
         self.spaces[0].root_pa = root_pa;
@@ -349,109 +351,47 @@ pub fn boot_kernel(kernel: &mut Kernel, boot_info: &BootInfo, hal: &mut dyn Hal)
         return false;
     }
 
-    let (bundle_ok, _) =
-        validate_init_bundle(boot_info.init_bundle_phys, boot_info.init_bundle_len);
+    let (bundle_ok, _) = validate_init_bundle(boot_info.init_bundle_phys, boot_info.init_bundle_len);
     let init_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
     let ram_kb = (kernel.frames.used_frames() as u64) * 4;
     let (mut all_ok, mut ipc_t, mut ipc_ns, mut bar0, mut c1, mut c2, mut ser, mut fb_crc) =
         (false, 0u64, 0u64, 0u64, 0u64, 0u64, [0u8; 16], 0u64);
+    let (mut linux_guest_ok, mut iommu_hw): (bool, &[u8]) = (false, b"none");
     if hal.supports_hw_el0() {
-        kernel.crash_log.emit_boot_phase(
-            hal,
-            b"kernel_mmu_ready",
-            arch_name,
-            mode_name,
-            init_us,
-            ram_kb,
-        );
+        iommu_hw = arch::discover_iommu_hw(boot_info.hw_table_kind, boot_info.hw_table_phys);
+        kernel.crash_log.emit_boot_phase(hal, b"kernel_mmu_ready", arch_name, mode_name, init_us, ram_kb);
         if let Ok(rep) = loader::boot_el0_userspace(kernel, boot_info, hal) {
             let (bp, hw) = (rep.boot_page, hal.hw_counters());
             for (i, &name) in ORACLE_NAMES.iter().enumerate() {
-                kernel.crash_log.emit_oracle(
-                    hal,
-                    name,
-                    ((bp.report_oracles_mask >> i) & 1) != 0,
-                    bp.report_oracle_ticks[i],
-                    bp.report_oracle_ns[i],
-                );
+                kernel.crash_log.emit_oracle(hal, name, ((bp.report_oracles_mask >> i) & 1) != 0, bp.report_oracle_ticks[i], bp.report_oracle_ns[i]);
             }
             if bp.report_fault_pc != 0 {
-                kernel.crash_log.emit_fault(
-                    hal,
-                    b"drv-nvme",
-                    b"el0_data_abort_unmapped",
-                    bp.report_fault_pc,
-                    bp.report_fault_far,
-                    bp.report_restart_us.max(1),
-                );
+                kernel.crash_log.emit_fault(hal, b"drv-nvme", b"el0_data_abort_unmapped", bp.report_fault_pc, bp.report_fault_far, bp.report_restart_us.max(1));
             }
             let ui_us = hal.clock_now_ns().saturating_sub(t0_ns) / 1000;
-            kernel.crash_log.emit_boot_phase(
-                hal,
-                b"ui_first_frame",
-                arch_name,
-                mode_name,
-                ui_us,
-                (kernel.frames.used_frames() as u64) * 4,
-            );
-            let hw_ok = hw.el0_entries >= 4
-                && hw.svc_traps >= 100
-                && hw.ttbr0_or_cr3_switches >= 20
-                && hw.data_aborts_caught >= 1;
-            let nvme_ok = bp.report_nvme_magic_ok == 1
-                && bp.report_nvme_crc32c != 0
-                && bp.report_nvme_crc32c == bp.report_nvme_crc32c_respawn;
-            all_ok = bundle_ok
-                && rep.clean_exit
-                && bp.report_oracles_mask == 0x3F
-                && hw_ok
-                && nvme_ok
-                && bp.report_ui_fb_crc32c != 0;
+            kernel.crash_log.emit_boot_phase(hal, b"ui_first_frame", arch_name, mode_name, ui_us, (kernel.frames.used_frames() as u64) * 4);
+            let hw_ok = hw.el0_entries >= 4 && hw.svc_traps >= 100 && hw.ttbr0_or_cr3_switches >= 20 && hw.data_aborts_caught >= 1;
+            let nvme_ok = bp.report_nvme_magic_ok == 1 && bp.report_nvme_crc32c != 0 && bp.report_nvme_crc32c == bp.report_nvme_crc32c_respawn;
+            linux_guest_ok = kernel.hw_restricted_exits >= 2 && bp.report_linux_guest_ok == 1;
+            all_ok = bundle_ok && rep.clean_exit && bp.report_oracles_mask == 0x3F && hw_ok && nvme_ok && bp.report_ui_fb_crc32c != 0;
             (ipc_t, ipc_ns, bar0, c1, c2, ser, fb_crc) = (
-                bp.report_ipc_ticks,
-                bp.report_ipc_ns,
-                rep.nvme_dev.map(|d| d.bar0_phys).unwrap_or(0),
-                bp.report_nvme_crc32c,
-                bp.report_nvme_crc32c_respawn,
-                bp.report_nvme_serial,
-                bp.report_ui_fb_crc32c,
+                bp.report_ipc_ticks, bp.report_ipc_ns, rep.nvme_dev.map(|d| d.bar0_phys).unwrap_or(0),
+                bp.report_nvme_crc32c, bp.report_nvme_crc32c_respawn, bp.report_nvme_serial, bp.report_ui_fb_crc32c,
             );
         }
     } else {
-        kernel
-            .crash_log
-            .emit_boot_phase(hal, b"init_ready", arch_name, mode_name, init_us, ram_kb);
+        kernel.crash_log.emit_boot_phase(hal, b"init_ready", arch_name, mode_name, init_us, ram_kb);
         let (oracles_ok, ipc_ticks) = kernel.run_mock_oracles(hal);
         (all_ok, ipc_t, ipc_ns) = (bundle_ok && oracles_ok, ipc_ticks, ipc_ticks);
     }
 
-    let (total_us, freq_hz, hw) = (
-        hal.clock_now_ns().saturating_sub(t0_ns) / 1000,
-        hal.timer_freq_hz(),
-        hal.hw_counters(),
-    );
+    let (total_us, freq_hz, hw) = (hal.clock_now_ns().saturating_sub(t0_ns) / 1000, hal.timer_freq_hz(), hal.hw_counters());
     kernel.crash_log.emit_summary_hw(
-        hal,
-        all_ok,
-        total_us,
-        ipc_t,
-        ipc_ns,
-        freq_hz,
-        boot_info.init_bundle_len,
-        hw,
-        bar0,
-        c1,
-        c2,
-        &ser,
-        fb_crc,
-        kernel.hw_v2_syscalls,
+        hal, all_ok, total_us, ipc_t, ipc_ns, freq_hz, boot_info.init_bundle_len, hw,
+        bar0, c1, c2, &ser, fb_crc, kernel.hw_v2_syscalls, kernel.hw_restricted_exits,
+        linux_guest_ok, iommu_hw,
     );
-    kernel.crash_log.flush_to_phys(
-        boot_info.crash_log_phys,
-        boot_info.crash_log_len,
-        all_ok,
-        !all_ok,
-    );
+    kernel.crash_log.flush_to_phys(boot_info.crash_log_phys, boot_info.crash_log_len, all_ok, !all_ok);
     if (boot_info.boot_flags & BOOT_FLAG_AUTOTEST_EXIT) != 0 {
         hal.shutdown((boot_info.boot_flags & BOOT_FLAG_TRIAL_HIL) != 0);
     }

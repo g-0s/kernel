@@ -185,6 +185,127 @@ pub fn probe_smmu_v3(base_pa: u64) -> Option<SmmuV3Caps> {
     }
 }
 
+fn le16(buf: &[u8], off: usize) -> Option<u16> {
+    let s = buf.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn le32(buf: &[u8], off: usize) -> Option<u32> {
+    let s = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn le64(buf: &[u8], off: usize) -> Option<u64> {
+    let s = buf.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// Scans an ACPI `IORT` table for a type-4 SMMUv3 node and returns its non-zero 4 KiB-aligned base.
+pub fn parse_iort_smmu_base(iort: &[u8]) -> Option<u64> {
+    if iort.len() < 48 || iort.get(0..4) != Some(b"IORT".as_slice()) {
+        return None;
+    }
+    let total = le32(iort, 4)? as usize;
+    if total < 48 || total > iort.len() {
+        return None;
+    }
+    let node_count = le32(iort, 36)?.min(256);
+    let mut off = le32(iort, 40)? as usize;
+    if off < 48 || off > total {
+        return None;
+    }
+    for _ in 0..node_count {
+        if off.checked_add(16).is_none_or(|e| e > total) {
+            return None;
+        }
+        let ntype = *iort.get(off)?;
+        let nlen = le16(iort, off + 1)? as usize;
+        let next = off.checked_add(nlen)?;
+        if nlen < 16 || next > total {
+            return None;
+        }
+        if ntype == 4 {
+            if nlen < 24 {
+                return None;
+            }
+            let base = le64(iort, off + 16)?;
+            if base != 0 && (base & 0xFFF) == 0 {
+                return Some(base);
+            }
+        }
+        off = next;
+    }
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+fn acpi_sum_ok(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+fn phys_slice(pa: u64, len: usize) -> Option<&'static [u8]> {
+    if pa < 0x1000 || pa >= (1u64 << 48) || len == 0 || len > 65536 {
+        return None;
+    }
+    pa.checked_add(len as u64).filter(|&end| end <= (1u64 << 48))?;
+    // SAFETY: `pa..pa+len` is a bounded, non-null firmware ACPI region identity-mapped by UEFI.
+    Some(unsafe { core::slice::from_raw_parts(pa as *const u8, len) })
+}
+
+/// Scans ACPI RSDP -> XSDT/RSDT -> `IORT` -> SMMUv3 node and probes MMIO hardware registers.
+pub fn discover_iommu_hw(rsdp_phys: u64) -> &'static [u8] {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        let Some(r20) = phys_slice(rsdp_phys, 20) else { return b"none"; };
+        if r20.get(0..8) != Some(b"RSD PTR ".as_slice()) || !acpi_sum_ok(r20) {
+            return b"none";
+        }
+        let (use_xsdt, sdt_phys) = if r20[15] >= 2 {
+            let Some(r36) = phys_slice(rsdp_phys, 36) else { return b"none"; };
+            let rlen = le32(r36, 20).map_or(0, |v| v as usize);
+            if !(36..=4096).contains(&rlen) { return b"none"; }
+            let Some(full) = phys_slice(rsdp_phys, rlen) else { return b"none"; };
+            if !acpi_sum_ok(full) { return b"none"; }
+            match le64(r36, 24) {
+                Some(x) if x != 0 => (true, x),
+                _ => (false, le32(r20, 16).map_or(0, |v| v as u64)),
+            }
+        } else {
+            (false, le32(r20, 16).map_or(0, |v| v as u64))
+        };
+        let Some(sdt_hdr) = phys_slice(sdt_phys, 36) else { return b"none"; };
+        let exp = if use_xsdt { b"XSDT" } else { b"RSDT" };
+        if sdt_hdr.get(0..4) != Some(exp.as_slice()) { return b"none"; }
+        let sdt_len = le32(sdt_hdr, 4).map_or(0, |v| v as usize);
+        if !(36..=65536).contains(&sdt_len) { return b"none"; }
+        let Some(sdt) = phys_slice(sdt_phys, sdt_len) else { return b"none"; };
+        if !acpi_sum_ok(sdt) { return b"none"; }
+        let stride = if use_xsdt { 8usize } else { 4usize };
+        let count = ((sdt_len - 36) / stride).min(64);
+        for i in 0..count {
+            let off = 36 + i * stride;
+            let tbl_pa = if use_xsdt { le64(sdt, off) } else { le32(sdt, off).map(|v| v as u64) };
+            let Some(pa) = tbl_pa else { continue; };
+            let Some(hdr) = phys_slice(pa, 36) else { continue; };
+            if hdr.get(0..4) != Some(b"IORT".as_slice()) { continue; }
+            let tlen = le32(hdr, 4).map_or(0, |v| v as usize);
+            if !(48..=65536).contains(&tlen) { continue; }
+            let Some(iort) = phys_slice(pa, tlen) else { continue; };
+            if !acpi_sum_ok(iort) { continue; }
+            if let Some(base) = parse_iort_smmu_base(iort) {
+                if probe_smmu_v3(base).is_some() { return b"smmuv3"; }
+            }
+        }
+        b"none"
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+    {
+        let _ = rsdp_phys;
+        b"none"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +428,59 @@ mod tests {
         assert_eq!(EVENTQ_BASE, 0x00A0);
         assert_eq!(EVENTQ_PROD, 0x00A8);
         assert_eq!(EVENTQ_CONS, 0x00AC);
+    }
+
+    #[test]
+    fn parse_iort_smmu_base_valid_and_malformed() {
+        // Valid IORT with a non-SMMU node (type 2 PCI RC, 32 bytes) followed by SMMUv3 (type 4, 68 bytes).
+        let mut buf = [0u8; 48 + 32 + 68];
+        let blen = buf.len() as u32;
+        buf[0..4].copy_from_slice(b"IORT");
+        buf[4..8].copy_from_slice(&blen.to_le_bytes());
+        buf[36..40].copy_from_slice(&2u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&48u32.to_le_bytes());
+        // Node 0: type 2, len 32
+        buf[48] = 2;
+        buf[49..51].copy_from_slice(&32u16.to_le_bytes());
+        // Node 1: type 4 (SMMUv3), len 68, base 0x0905_0000
+        let n1 = 48 + 32;
+        buf[n1] = 4;
+        buf[n1 + 1..n1 + 3].copy_from_slice(&68u16.to_le_bytes());
+        buf[n1 + 16..n1 + 24].copy_from_slice(&0x0905_0000u64.to_le_bytes());
+        assert_eq!(parse_iort_smmu_base(&buf), Some(0x0905_0000));
+
+        // Truncated buffer rejected.
+        assert_eq!(parse_iort_smmu_base(&buf[..47]), None);
+        assert_eq!(parse_iort_smmu_base(&buf[..buf.len() - 1]), None);
+
+        // Wrong signature rejected.
+        let mut bad_sig = buf;
+        bad_sig[0..4].copy_from_slice(b"DMAR");
+        assert_eq!(parse_iort_smmu_base(&bad_sig), None);
+
+        // Misaligned or zero base rejected.
+        let mut mis = buf;
+        mis[n1 + 16..n1 + 24].copy_from_slice(&0x0905_0004u64.to_le_bytes());
+        assert_eq!(parse_iort_smmu_base(&mis), None);
+        mis[n1 + 16..n1 + 24].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(parse_iort_smmu_base(&mis), None);
+
+        // Malformed zero-length node rejected (no infinite loop).
+        let mut bad_len = buf;
+        bad_len[49..51].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(parse_iort_smmu_base(&bad_len), None);
+
+        // Truncated SMMUv3 node (<24 bytes) rejected.
+        let mut short_smmu = [0u8; 48 + 16];
+        let slen = short_smmu.len() as u32;
+        short_smmu[0..4].copy_from_slice(b"IORT");
+        short_smmu[4..8].copy_from_slice(&slen.to_le_bytes());
+        short_smmu[36..40].copy_from_slice(&1u32.to_le_bytes());
+        short_smmu[40..44].copy_from_slice(&48u32.to_le_bytes());
+        short_smmu[48] = 4;
+        short_smmu[49..51].copy_from_slice(&16u16.to_le_bytes());
+        assert_eq!(parse_iort_smmu_base(&short_smmu), None);
+
+        assert_eq!(discover_iommu_hw(0), b"none");
     }
 }
