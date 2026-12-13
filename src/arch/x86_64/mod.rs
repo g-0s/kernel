@@ -1,4 +1,5 @@
 pub mod iommu;
+pub mod vm;
 pub mod wdt;
 
 use crate::hal::{Hal, HwCounters, TrapFrame, UserTrap};
@@ -323,6 +324,16 @@ impl Hal for X86_64Hal {
 
     fn hw_counters(&self) -> HwCounters {
         HwCounters { el0_entries: HW_EL0_ENTRIES.load(Ordering::Relaxed), svc_traps: HW_SVC_TRAPS.load(Ordering::Relaxed), ttbr0_or_cr3_switches: HW_CR3_SWITCHES.load(Ordering::Relaxed), data_aborts_caught: HW_DATA_ABORTS.load(Ordering::Relaxed) }
+    }
+
+    fn read_user_tls(&self) -> u64 {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))] { rdmsr(0xC000_0100) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] { 0 }
+    }
+
+    fn write_user_tls(&mut self, tls: u64) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))] { wrmsr(0xC000_0100, tls); }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))] { let _ = tls; }
     }
 
     fn flush_tlb(&mut self, va: u64) {

@@ -111,6 +111,12 @@ pub trait Hal {
 
     fn flush_icache(&mut self) {}
 
+    fn read_user_tls(&self) -> u64 {
+        0
+    }
+
+    fn write_user_tls(&mut self, _tls: u64) {}
+
     fn put_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.put_byte(b);

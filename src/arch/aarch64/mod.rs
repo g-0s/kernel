@@ -1,4 +1,5 @@
 pub mod iommu;
+pub mod vm;
 
 use crate::hal::{Hal, HwCounters, TrapFrame, UserTrap};
 use crate::mm::{split_vaddr_4level, FramePool};
@@ -427,6 +428,26 @@ impl Hal for AArch64Hal {
                 asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nomem, nostack));
             }
         }
+    }
+
+    fn read_user_tls(&self) -> u64 {
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        {
+            let tls: u64;
+            // SAFETY: Reading architectural `tpidr_el0` user TLS register at EL1 is side-effect free.
+            unsafe { asm!("mrs {}, tpidr_el0", out(reg) tls, options(nomem, nostack, preserves_flags)); }
+            tls
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+        { 0 }
+    }
+
+    fn write_user_tls(&mut self, tls: u64) {
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        // SAFETY: Writing `tpidr_el0` updates only EL0 user thread-pointer state.
+        unsafe { asm!("msr tpidr_el0, {}", in(reg) tls, options(nomem, nostack, preserves_flags)); }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+        let _ = tls;
     }
 
     fn ack_irq(&mut self, irq: u32) {

@@ -5,18 +5,20 @@ use crate::Kernel;
 use core::mem::{align_of, size_of};
 use g_0s_abi::{
     CapId, CapRights, CapType, IommuMapReq, RestrictedReason, RestrictedState, SysError,
-    VmExitInfo, VmExitReason, WaitItem,
+    VmCtrlOp, VmExitInfo, VmExitReason, VmMemRegion, WaitItem,
 };
 
 pub const MAX_IOMMU_DOMAINS: usize = 32;
 pub const MAX_MAPPINGS_PER_DOMAIN: usize = 64;
 pub const MAX_VMS: usize = 16;
+pub const MAX_VM_REGIONS: usize = 16;
 pub const MAX_WAIT_MANY: usize = 32;
 
 const EMPTY_MAP: IommuMapping = IommuMapping { valid: false, iova: 0, pa: 0, len: 0, rights: CapRights::NONE };
 const EMPTY_DOM: IommuDomain = IommuDomain { allocated: false, bdf_or_stream: 0, faults: 0, mappings: [EMPTY_MAP; MAX_MAPPINGS_PER_DOMAIN] };
-const EMPTY_VM: VmSlot = VmSlot { allocated: false, entries: 0, kicks: 0, last_exit: VmExitInfo { reason: 0, _pad: 0, gpa: 0, info0: 0, info1: 0 } };
-const EMPTY_RS: RestrictedSlot = RestrictedSlot { active: false, space_id: 0, state_ptr: 0, state: RestrictedState { pc: 0, sp: 0, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 }, sup_space_id: 0, sup_tf: TrapFrame::zero() };
+const EMPTY_VM_REGION: VmRegionSlot = VmRegionSlot { valid: false, gpa: 0, pa: 0, len: 0, rights: CapRights::NONE };
+const EMPTY_VM: VmSlot = VmSlot { allocated: false, entries: 0, kicks: 0, last_exit: VmExitInfo { reason: 0, _pad: 0, gpa: 0, info0: 0, info1: 0 }, regions: [EMPTY_VM_REGION; MAX_VM_REGIONS] };
+const EMPTY_RS: RestrictedSlot = RestrictedSlot { active: false, space_id: 0, state_ptr: 0, state: RestrictedState { pc: 0, sp: 0, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0, tls: 0 }, sup_space_id: 0, sup_tf: TrapFrame::zero() };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IommuMapping {
@@ -154,12 +156,22 @@ impl Default for IommuTable {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmRegionSlot {
+    pub valid: bool,
+    pub gpa: u64,
+    pub pa: u64,
+    pub len: u64,
+    pub rights: CapRights,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VmSlot {
     pub allocated: bool,
     pub entries: u64,
     pub kicks: u64,
     pub last_exit: VmExitInfo,
+    pub regions: [VmRegionSlot; MAX_VM_REGIONS],
 }
 
 pub struct VmTable {
@@ -173,6 +185,13 @@ impl VmTable {
         }
     }
 
+    fn vm_mut(&mut self, id: usize) -> Result<&mut VmSlot, SysError> {
+        if id >= MAX_VMS || !self.vms[id].allocated {
+            return Err(SysError::InvalidCap);
+        }
+        Ok(&mut self.vms[id])
+    }
+
     pub fn alloc_vm(&mut self) -> Result<usize, SysError> {
         let i = (0..MAX_VMS)
             .find(|&i| !self.vms[i].allocated)
@@ -180,6 +199,32 @@ impl VmTable {
         self.vms[i] = EMPTY_VM;
         self.vms[i].allocated = true;
         Ok(i)
+    }
+
+    pub fn map_stage2(&mut self, id: usize, gpa: u64, pa: u64, len: u64, rights: CapRights) -> Result<(), SysError> {
+        if rights.violates_wx() { return Err(SysError::InvalidRights); }
+        if len == 0 || gpa.checked_add(len).is_none() || pa.checked_add(len).is_none() { return Err(SysError::InvalidArg); }
+        if !is_page_aligned(gpa | pa | len) { return Err(SysError::NotAligned); }
+        let vm = self.vm_mut(id)?;
+        let (end, mut free_idx) = (gpa + len, None);
+        for (i, r) in vm.regions.iter().enumerate() {
+            if r.valid {
+                if gpa < r.gpa + r.len && r.gpa < end { return Err(SysError::InvalidArg); }
+            } else if free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+        let idx = free_idx.ok_or(SysError::TableFull)?;
+        vm.regions[idx] = VmRegionSlot { valid: true, gpa, pa, len, rights };
+        Ok(())
+    }
+
+    pub fn unmap_stage2(&mut self, id: usize, gpa: u64) -> Result<(), SysError> {
+        if !is_page_aligned(gpa) { return Err(SysError::NotAligned); }
+        for r in self.vm_mut(id)?.regions.iter_mut() {
+            if r.valid && r.gpa == gpa { *r = EMPTY_VM_REGION; }
+        }
+        Ok(())
     }
 
     pub fn revoke_vm(&mut self, vm_id: usize) {
@@ -323,6 +368,26 @@ impl Kernel {
         Ok(reason as u64)
     }
 
+    pub fn sys_vm_ctrl(&mut self, tid: usize, op: u32, a0: u64, a1: u64, a2: u64) -> Result<u64, SysError> {
+        let sid = self.thread_space(tid)?;
+        match VmCtrlOp::from_u32(op) {
+            Some(VmCtrlOp::Create) => self.alloc_vm(sid, CapRights::CTRL.union(CapRights::READ)).map(|c| c.0 as u64),
+            Some(VmCtrlOp::MapStage2) => {
+                let req: VmMemRegion = read_user_struct(a0)?;
+                let vm_id = self.cap_slot(sid, req.vm_cap, CapType::Vm, CapRights::CTRL)?.object_id as usize;
+                let mem = self.cap_slot(sid, req.mem_cap, CapType::Memory, req.rights)?;
+                if req.len > mem.object_len { return Err(SysError::InvalidArg); }
+                self.v2.vms.map_stage2(vm_id, req.gpa, mem.object_id, req.len, req.rights).map(|()| 0)
+            }
+            Some(VmCtrlOp::UnmapStage2) => {
+                let vm_id = self.cap_slot(sid, CapId(a0 as u32), CapType::Vm, CapRights::CTRL)?.object_id as usize;
+                self.v2.vms.unmap_stage2(vm_id, a1).map(|()| 0)
+            }
+            Some(VmCtrlOp::Enter) => self.sys_vm_enter(tid, CapId(a0 as u32), a1, a2),
+            None => Err(SysError::InvalidArg),
+        }
+    }
+
     fn prep_restricted(&self, tid: usize, space_cap: CapId, ptr: u64) -> Result<(usize, usize, u64, RestrictedState), SysError> {
         let sid = self.thread_space(tid)?;
         let (target_sid, target_root_pa) = self.space_root(sid, space_cap)?;
@@ -355,8 +420,12 @@ impl Kernel {
             let mut gtf = TrapFrame::zero();
             (gtf.pc, gtf.sp, gtf.pstate) = (st.pc, st.sp, st.flags);
             gtf.regs[..16].copy_from_slice(&st.regs);
+            let sup_tls = hal.read_user_tls();
+            hal.write_user_tls(st.tls);
             hal.switch_address_space(target_root_pa);
             let trap = hal.enter_user(&mut gtf);
+            st.tls = hal.read_user_tls();
+            hal.write_user_tls(sup_tls);
             hal.switch_address_space(sup_root_pa);
             self.hw_restricted_exits = self.hw_restricted_exits.saturating_add(1);
             (st.pc, st.sp, st.flags) = (gtf.pc, gtf.sp, gtf.pstate);
@@ -603,7 +672,7 @@ mod tests {
         sup_tf.regs[19] = 0xCAFE_BABE;
         k.threads[0].tf = sup_tf;
 
-        let mut st = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 };
+        let mut st = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, ..RestrictedState::default() };
         let ptr = &mut st as *mut _ as u64;
         let mut hal = HwEl0MockHal { switches: Vec::new(), step: 0 };
 
@@ -643,5 +712,120 @@ mod tests {
         let mut mock_hal = TestHal;
         assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut mock_hal), Ok(RestrictedReason::Syscall as u64));
         assert_eq!(k.hw_restricted_exits, 4);
+    }
+
+    #[test]
+    fn restricted_enter_hw_swaps_and_restores_user_tls() {
+        struct TlsMockHal {
+            user_tls: u64,
+            guest_seen_tls: u64,
+            next_guest_tls: u64,
+            fault_next: bool,
+        }
+        impl Hal for TlsMockHal {
+            fn arch_id(&self) -> u32 { ARCH_AARCH64 }
+            fn put_byte(&mut self, _b: u8) {}
+            fn clock_now_ns(&self) -> u64 { 0 }
+            fn read_cycles(&self) -> u64 { 1 }
+            fn arm_watchdog(&mut self, _s: u16) -> bool { false }
+            fn kick_watchdog(&mut self) {}
+            fn map_page(&mut self, _r: u64, _va: u64, _pa: u64, _rt: CapRights) -> Result<(), SysError> { Ok(()) }
+            fn unmap_page(&mut self, _r: u64, _va: u64) -> Result<(), SysError> { Ok(()) }
+            fn flush_tlb(&mut self, _va: u64) {}
+            fn ack_irq(&mut self, _irq: u32) {}
+            fn shutdown(&mut self, _r: bool) {}
+            fn probe_kernel_read_trap(&mut self) -> bool { true }
+            fn supports_hw_el0(&self) -> bool { true }
+            fn read_user_tls(&self) -> u64 { self.user_tls }
+            fn write_user_tls(&mut self, tls: u64) { self.user_tls = tls; }
+            fn enter_user(&mut self, tf: &mut TrapFrame) -> UserTrap {
+                self.guest_seen_tls = self.user_tls;
+                self.user_tls = self.next_guest_tls;
+                tf.pc += 4;
+                if self.fault_next {
+                    UserTrap::DataAbort { far: 0x1000, esr: 0x9200_0004 }
+                } else {
+                    UserTrap::Svc
+                }
+            }
+        }
+
+        let mut k = setup_kernel();
+        let budget = k.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)).expect("b");
+        let sp = k.sys_space_create(0, budget, CAP_NONE).expect("space");
+
+        let sup_tls = 0x1111_2222_3333_4444u64;
+        let guest_in = 0xCAFE_BABE_1234_5678u64;
+        let guest_out = 0xDEAD_BEEF_0000_0001u64;
+        let mut hal = TlsMockHal {
+            user_tls: sup_tls,
+            guest_seen_tls: 0,
+            next_guest_tls: guest_out,
+            fault_next: false,
+        };
+        let mut st = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, tls: guest_in, ..RestrictedState::default() };
+        let ptr = &mut st as *mut _ as u64;
+
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut hal), Ok(RestrictedReason::Syscall as u64));
+        assert_eq!(hal.guest_seen_tls, guest_in);
+        assert_eq!(st.tls, guest_out);
+        assert_eq!(hal.user_tls, sup_tls);
+
+        // Verify supervisor TLS is also restored when guest exits with a hardware exception.
+        hal.fault_next = true;
+        hal.next_guest_tls = 0x5555_6666_7777_8888;
+        assert_eq!(k.sys_restricted_enter_hw(0, sp, ptr, &mut hal), Ok(RestrictedReason::Exception as u64));
+        assert_eq!(hal.guest_seen_tls, guest_out);
+        assert_eq!(st.tls, 0x5555_6666_7777_8888);
+        assert_eq!(hal.user_tls, sup_tls);
+    }
+
+    #[test]
+    fn vm_ctrl_create_stage2_map_unmap_enter_and_revoke() {
+        let mut k = setup_kernel();
+        let vm = CapId(k.sys_vm_ctrl(0, VmCtrlOp::Create as u32, 0, 0, 0).expect("create") as u32);
+        let rw = CapRights::READ.union(CapRights::WRITE);
+        let mem = k.grant_frame_cap(0, rw).expect("mem");
+        let pa = k.spaces[0].caps.lookup(mem).expect("slot").object_id;
+
+        // Invalid op rejected
+        assert_eq!(k.sys_vm_ctrl(0, 99, 0, 0, 0), Err(SysError::InvalidArg));
+
+        // W^X rejected
+        let wx_req = VmMemRegion { vm_cap: vm, mem_cap: mem, gpa: 0x4000_0000, len: PAGE_SIZE, rights: CapRights::WRITE.union(CapRights::EXEC), _pad: 0 };
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::MapStage2 as u32, &wx_req as *const _ as u64, 0, 0), Err(SysError::InvalidRights));
+
+        // Unaligned GPA rejected
+        let bad_align = VmMemRegion { vm_cap: vm, mem_cap: mem, gpa: 0x4000_0100, len: PAGE_SIZE, rights: rw, _pad: 0 };
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::MapStage2 as u32, &bad_align as *const _ as u64, 0, 0), Err(SysError::NotAligned));
+
+        // Valid MapStage2 succeeds
+        let req = VmMemRegion { vm_cap: vm, mem_cap: mem, gpa: 0x4000_0000, len: PAGE_SIZE, rights: rw, _pad: 0 };
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::MapStage2 as u32, &req as *const _ as u64, 0, 0), Ok(0));
+        assert!(k.v2.vms.vms[0].regions[0].valid);
+        assert_eq!((k.v2.vms.vms[0].regions[0].gpa, k.v2.vms.vms[0].regions[0].pa), (0x4000_0000, pa));
+
+        // Overlapping GPA rejected
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::MapStage2 as u32, &req as *const _ as u64, 0, 0), Err(SysError::InvalidArg));
+
+        // UnmapStage2 (unaligned rejected, valid clears region)
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::UnmapStage2 as u32, vm.0 as u64, 0x4000_0004, 0), Err(SysError::NotAligned));
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::UnmapStage2 as u32, vm.0 as u64, 0x4000_0000, 0), Ok(0));
+        assert!(!k.v2.vms.vms[0].regions[0].valid);
+
+        // Re-map then Enter via VmCtrlOp::Enter
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::MapStage2 as u32, &req as *const _ as u64, 0, 0), Ok(0));
+        let mut exit = VmExitInfo::default();
+        assert_eq!(
+            k.sys_vm_ctrl(0, VmCtrlOp::Enter as u32, vm.0 as u64, &mut exit as *mut _ as u64, 7),
+            Ok(VmExitReason::Unknown as u64)
+        );
+        assert_eq!((exit.reason, exit.info0), (VmExitReason::Unknown as u32, 7));
+
+        // CapRevoke tears down VmSlot and all Stage-2 regions
+        assert_eq!(k.sys_cap_revoke(0, vm), Ok(1));
+        assert!(!k.v2.vms.vms[0].allocated);
+        assert!(k.v2.vms.vms[0].regions.iter().all(|r| !r.valid));
+        assert_eq!(k.sys_vm_ctrl(0, VmCtrlOp::UnmapStage2 as u32, vm.0 as u64, 0x4000_0000, 0), Err(SysError::InvalidCap));
     }
 }

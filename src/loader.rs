@@ -373,7 +373,7 @@ pub(crate) fn handle_syscall(kernel: &mut Kernel, hal: &mut dyn Hal, tid: usize)
             Ok(Some(len as u64))
         }
         SyscallNum::IommuCtrl => kernel.sys_iommu_ctrl(tid, a[0] as u32, a[1], a[2], a[3]).map(Some),
-        SyscallNum::VmEnter => kernel.sys_vm_enter(tid, c0, a[1], a[2]).map(Some),
+        SyscallNum::VmEnter => kernel.sys_vm_ctrl(tid, a[0] as u32, a[1], a[2], a[3]).map(Some),
         SyscallNum::RestrictedEnter => kernel.sys_restricted_enter_hw(tid, c0, a[1], hal).map(Some),
         SyscallNum::WaitMany => kernel.sys_wait_many(tid, a[0], a[1] as u32, a[2]).map(Some),
     };
@@ -577,7 +577,7 @@ pub fn boot_el0_userspace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g_0s_abi::{MemKind, MemRegion, RestrictedReason, RestrictedState, VmExitInfo, VmExitReason, WaitItem, CAP_NONE};
+    use g_0s_abi::{MemKind, MemRegion, RestrictedReason, RestrictedState, VmCtrlOp, VmExitInfo, VmExitReason, WaitItem, CAP_NONE};
 
     struct MockHal;
     impl Hal for MockHal {
@@ -625,13 +625,14 @@ mod tests {
         assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
         assert_eq!(k.hw_v2_syscalls, 1);
 
-        // 2. VmEnter
+        // 2. VmEnter (via unified VmCtrlOp::Enter)
         let vm_cap = k.alloc_vm(0, CapRights::CTRL).expect("vm");
         let mut exit_info = VmExitInfo::default();
         k.threads[0].tf = TrapFrame::zero();
-        k.threads[0].tf.regs[0] = vm_cap.0 as u64;
-        k.threads[0].tf.regs[1] = &mut exit_info as *mut _ as u64;
-        k.threads[0].tf.regs[2] = 1;
+        k.threads[0].tf.regs[0] = VmCtrlOp::Enter as u64;
+        k.threads[0].tf.regs[1] = vm_cap.0 as u64;
+        k.threads[0].tf.regs[2] = &mut exit_info as *mut _ as u64;
+        k.threads[0].tf.regs[3] = 1;
         k.threads[0].tf.regs[8] = SyscallNum::VmEnter as u64;
         assert_eq!(handle_syscall(&mut k, &mut hal, 0), None);
         assert_eq!(k.threads[0].tf.regs[0], VmExitReason::Unknown as u64);
@@ -640,7 +641,7 @@ mod tests {
         // 3. RestrictedEnter
         let budget = k.grant_frame_cap(0, CapRights::READ.union(CapRights::WRITE)).expect("budget");
         let space_cap = k.sys_space_create(0, budget, CAP_NONE).expect("space");
-        let mut rstate = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 };
+        let mut rstate = RestrictedState { pc: 0x0040_1000, sp: 0x00A0_FF00, ..RestrictedState::default() };
         k.threads[0].tf = TrapFrame::zero();
         k.threads[0].tf.regs[0] = space_cap.0 as u64;
         k.threads[0].tf.regs[1] = &mut rstate as *mut _ as u64;
@@ -719,7 +720,7 @@ mod tests {
         let guest_root = k.spaces[0].caps.lookup(budget).expect("slot").object_id;
         let space_cap = k.sys_space_create(0, budget, CAP_NONE).expect("space");
 
-        let mut rstate = RestrictedState { pc: 0x0040_0000, sp: 0x0040_1F00, flags: 0, regs: [0; 16], trap_code: 0, trap_addr: 0 };
+        let mut rstate = RestrictedState { pc: 0x0040_0000, sp: 0x0040_1F00, ..RestrictedState::default() };
         let mut hal = HwHal { switches: alloc::vec::Vec::new(), trap_idx: 0 };
 
         k.threads[0].tf = TrapFrame::zero();
